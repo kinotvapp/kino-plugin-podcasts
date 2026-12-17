@@ -4,13 +4,13 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { root, validate } from "./harness.mjs";
 
-test("the manifest is Kino Podcast 1.0.2 at apiVersion 35, no categories, screen, queue and progress", async () => {
+test("the manifest is Kino Podcast 1.0.3 at apiVersion 35, no categories, screen, queue and progress", async () => {
   const r = await validate(root);
   assert.deepEqual(r.problems, []);
   const m = JSON.parse(readFileSync(join(root, "kino-plugin.json"), "utf8"));
   assert.equal(m.id, "kino-podcast");
   assert.equal(m.name, "Kino Podcast");
-  assert.equal(m.version, "1.0.2");
+  assert.equal(m.version, "1.0.3");
   assert.equal(m.apiVersion, 35);
   assert.equal(m.categories, undefined);
   assert.deepEqual(m.hosts, ["itunes.apple.com", "rss.marketingtools.apple.com", "rss.applemarketingtools.com", "*.mzstatic.com"]);

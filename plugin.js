@@ -8,7 +8,7 @@
 // Declared hosts: itunes.apple.com, rss.marketingtools.apple.com, rss.applemarketingtools.com and *.mzstatic.com; feeds go
 // through fetchHosts "any". Skeleton: every export answers empty until its task fills it in.
 
-const VERSION = "1.0.0"; // the manifest's version, sent in the User-Agent
+const VERSION = "1.0.3"; // the manifest's version, sent in the User-Agent
 const TIMEOUT_MS = 8000;
 const SIX_HOURS = 6 * 3600 * 1000;
 const ITUNES = "https://itunes.apple.com/";
@@ -738,13 +738,11 @@ const tw = (es, en, k = "text") => ({ [k]: es, [k + "En"]: en });
 const SIZES = [16, 24, 32, 40, 48, 64, 80, 96, 120, 160, 200, 240, 320, 400, 480, 560, 640];
 const snap = (n) => SIZES.find((x) => x >= n) || SIZES[SIZES.length - 1];
 const dp = (v) => Math.min(400, Math.max(0, Math.round(Number(v)) || 0));
-const SCREEN_TABS = ["queue", "new", "search"];
-const OPEN_MAX = 12; // followed shows checked per open
+const SCREEN_TABS = ["queue", "following", "search"];
+const OPEN_MAX = 6; // followed shows checked per open (a fresh cache costs no fetch)
 const OPEN_PARALLEL = 4;
 const OPEN_BUDGET_MS = 10000; // no new feed starts after this: Kino cuts a call at 20 s
 const OPEN_FEED_MS = 5000; // one feed's timeout, so the last one started still ends well before 20 s
-const SUGGEST_MAX = 6;
-const NEW_MAX = 60; // Nuevos rows drawn (5 nodes each): well under Kino's 600
 const SHOW_EPS_MAX = 30;
 const RESULTS_MAX = 25;
 const ID_OK = /^[A-Za-z0-9._~-]+$/;
@@ -833,6 +831,9 @@ async function openHome(state) {
 
 const BUSY_EVENTS = ["open", "retry", "tab", "search", "show", "follow", "cat", "country"];
 const START_MAX = 9;
+const HOME_MAX = 10; // "Nuevos de lo que sigues" rows (5 nodes each)
+const HOME_CAND = 24;
+const HOME_SHOWS = 20; // covers of followed shows drawn (3 nodes each)
 const firstRun = () => !queueList().length && !following().length;
 // [label es, label en, search term es, search term en]
 const CATS = [["Noticias", "News", "noticias", "news"], ["Historia", "History", "historia", "history"], ["Comedia", "Comedy", "comedia", "comedy"], ["Deportes", "Sports", "deportes", "sports"],
@@ -987,8 +988,13 @@ async function handleEvent(ev) {
     case "unfollow":
       unfollow(arg || (state.show && state.show.id));
       return bump(state);
-    case "playN":
-      return playFrom(newEpisodes().slice(0, NEW_MAX), arg, state);
+    case "playH":
+      return playFrom(homeCandidates(), arg, state);
+    case "addH": {
+      const found = homeCandidates().find((x) => x.key === arg);
+      if (!found) return bump(state);
+      return { ...bump(state), ...(queueAdd(found) ? {} : { toast: FULL_TOAST() }) };
+    }
     case "playS":
       return playFrom(showEps(state.show), arg, state);
     case "addS": {
@@ -1019,11 +1025,6 @@ async function handleEvent(ev) {
     case "rm":
       queueRemove(arg);
       return bump(state);
-    case "add": {
-      const found = newEpisodes().find((x) => x.key === arg);
-      if (!found) return bump(state);
-      return { ...bump(state), ...(queueAdd(found) ? {} : { toast: FULL_TOAST() }) };
-    }
     case "pinYes":
     case "pinNo":
       setPinAsked();
@@ -1126,13 +1127,44 @@ function queueSection(state) {
   })];
 }
 
-function suggestSection() {
-  const list = newEpisodes().slice(0, SUGGEST_MAX);
-  if (!list.length) return [];
-  return [heading("sTitle", "Para agregar", "To add"), ...list.map((e, i) => ({ type: "Row", key: "s-row-" + i, crossAxisAlignment: "center", children: [
-    { type: "ListTile", key: "s-" + i, flex: 1, title: e.title, subtitle: subOf(e) || undefined, leading: avatar("s-av-" + i, e.show || e.title, e.art) },
-    { type: "IconButton", key: "add-" + i, icon: "add", ...tw("Agregar a la cola", "Add to queue", "labelText"), onPressed: { event: "add", arg: e.key } },
-  ] }))];
+// The latest episodes of the followed shows from the cached feeds, whatever was "seen" (following marks a show seen up to now, so
+// newEpisodes() is empty right after a follow): newest first, 4 a show, not in the queue. 24 at most: the state never holds them.
+function homeCandidates() {
+  const skip = new Set(queueList().map(refOfEp));
+  const out = [];
+  for (const s of following()) {
+    const hit = readJson("feed:" + s.id);
+    const list = hit && Array.isArray(hit.data) ? hit.data : [];
+    out.push(...list.filter((e) => isEp(e) && !skip.has(refOfEp(e))).sort((a, b) => b.date - a.date).slice(0, 4).map((e) => reduceEp({ ...e, art: e.art || s.art }, s.title)));
+  }
+  return out.sort((a, b) => b.date - a.date).slice(0, HOME_CAND);
+}
+
+// "Nuevos de lo que sigues": 10 at most, 2 a show, the finished ones (Kino's progress) skipped.
+async function newFromFollowed() {
+  const cand = homeCandidates();
+  const done = await Promise.all(cand.map(async (e) => {
+    try {
+      const p = kino.progress && typeof kino.progress.get === "function" ? await kino.progress.get(idOfEp(e)) : null;
+      return !!(p && p.done);
+    } catch {
+      return false;
+    }
+  }));
+  const per = {};
+  return cand.filter((e, i) => !done[i] && (per[e.showId] = (per[e.showId] || 0) + 1) <= 2).slice(0, HOME_MAX);
+}
+
+async function followedSection(L) {
+  const fol = following();
+  if (!fol.length) return [];
+  const list = await newFromFollowed();
+  const shows = fol.slice(0, HOME_SHOWS).map(slimShow);
+  return [
+    ...(list.length ? [heading("hTitle", "Nuevos de lo que sigues", "New from shows you follow"), ...epRows("h", list, L, { play: "playH", add: "addH" })] : []),
+    heading("fsTitle", "Lo que sigues", "Shows you follow"),
+    ...(L.tv ? showList("fs", shows, L) : [{ type: "GridView", key: "fsGrid", columns: { compact: 3, medium: 4, expanded: 6 }, gap: 12, children: shows.map((s, i) => coverCell("fs", s, i)) }]),
+  ];
 }
 
 // "Para empezar": only while nothing is queued and nothing followed (read from storage at draw time); chips without the Top if it failed.
@@ -1162,31 +1194,17 @@ async function queueBody(state, L) {
       { type: "Text", key: "title", style: "h3", bold: true, ...tw("Tu cola de escucha", "Your listening queue") },
     ] },
     await resumeCard(),
-    ...queueSection(state),
-    ...suggestSection(),
+    ...(queueList().length || !following().length ? queueSection(state) : []),
+    ...(await followedSection(L)),
     ...startSection(state, L),
   ];
 }
 
 const NAV = [
   { key: "queue", icon: "list", ...tw("Mi cola", "My queue", "label") },
-  { key: "new", icon: "schedule", ...tw("Nuevos", "New", "label") },
+  { key: "following", icon: "list", ...tw("Siguiendo", "Following", "label") },
   { key: "search", icon: "search", ...tw("Buscar", "Search", "label") },
 ];
-
-const MONTHS = {
-  es: ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"],
-  en: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-};
-// [es, en] of the day of a date: Hoy, Ayer, then "3 de marzo" / "Mar 3".
-function dayHead(ts) {
-  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
-  const d = new Date(ts);
-  const ago = Math.round((day(new Date()) - day(d)) / 86400000);
-  if (ago <= 0) return ["Hoy", "Today"];
-  if (ago === 1) return ["Ayer", "Yesterday"];
-  return [`${d.getDate()} de ${MONTHS.es[d.getMonth()]}`, `${MONTHS.en[d.getMonth()]} ${d.getDate()}`];
-}
 
 const httpsArt = (a) => (typeof a === "string" && /^https:\/\//i.test(a) ? a : undefined);
 
@@ -1224,22 +1242,6 @@ function epRows(p, list, L, ev, offset = 0, avatars = true) {
   });
 }
 
-function newBody(L) {
-  const title = heading("newTitle", "Nuevos", "New");
-  if (!following().length) return [title, { type: "emptyState", key: "newNone", icon: "search", ...tw("Aún no sigues podcasts", "You don't follow any podcasts yet", "title"), ...tw("Busca uno y toca Seguir: sus episodios nuevos salen aquí.", "Find one and tap Follow: its new episodes show up here.") }];
-  const list = newEpisodes().slice(0, NEW_MAX);
-  if (!list.length) return [title, { type: "emptyState", key: "newEmpty", icon: "check", ...tw("Estás al día", "You're all caught up", "title"), ...tw("No hay episodios nuevos de lo que sigues.", "No new episodes of what you follow.") }];
-  const out = [title];
-  for (let i = 0; i < list.length;) {
-    const [es, en] = dayHead(list[i].date);
-    let j = i;
-    while (j < list.length && dayHead(list[j].date)[0] === es) j++;
-    out.push({ type: "Text", key: "nday-" + i, style: "label", bold: true, color: "muted", ...tw(es, en) }, ...epRows("n", list.slice(i, j), L, { play: "playN", add: "add" }, i));
-    i = j;
-  }
-  return out;
-}
-
 // A cover with its name, pressed to open the podcast.
 function coverCell(prefix, s, i) {
   const art = httpsArt(s.art);
@@ -1247,6 +1249,14 @@ function coverCell(prefix, s, i) {
     art ? { type: "Image", key: `${prefix}-img-${i}`, url: art, aspect: "1:1", alt: s.title.slice(0, 80) } : avatar(`${prefix}-av-${i}`, s.title, undefined, 40),
     { type: "Text", key: `${prefix}-t-${i}`, style: "caption", maxLines: 2, text: s.title },
   ] };
+}
+
+// Siguiendo: the followed shows (cover + title, tap opens the page, where Siguiendo unfollows).
+function followingBody(L) {
+  const title = heading("folTitle", "Siguiendo", "Following");
+  const shows = following().slice(0, FOLLOW_MAX).map(slimShow);
+  if (!shows.length) return [title, { type: "emptyState", key: "folNone", icon: "search", ...tw("Aún no sigues podcasts", "You don't follow any podcasts yet", "title"), ...tw("Busca uno en Buscar y toca Seguir.", "Find one in Search and tap Follow.") }];
+  return [title, ...(L.tv ? showList("fl", shows, L) : [{ type: "GridView", key: "folGrid", columns: { compact: 3, medium: 4, expanded: 6 }, gap: 12, children: shows.map((x, i) => coverCell("fl", x, i)) }])];
 }
 
 function showList(prefix, list, L) {
@@ -1310,7 +1320,7 @@ export async function screen(c) {
   const L = look(ctx);
   const tab = SCREEN_TABS.includes(state.tab) ? state.tab : "queue";
   const pod = !!ctx.route && ctx.route.name === "podcast";
-  const body = pod ? podcastBody(state, L) : tab === "queue" ? await queueBody(state, L) : tab === "new" ? newBody(L) : searchBody(state, L);
+  const body = pod ? podcastBody(state, L) : tab === "queue" ? await queueBody(state, L) : tab === "following" ? followingBody(L) : searchBody(state, L);
   const pad = L.tv ? 48 : 16;
   const back = { type: "IconButton", key: "back", icon: "arrow_back", ...tw("Atrás", "Back", "labelText"), onPressed: { event: "back" } };
   // Hidden until a press that loads shows it at once (BUSY); every answer of those events hides it again (LOADED).

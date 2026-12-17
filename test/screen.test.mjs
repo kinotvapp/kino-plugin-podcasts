@@ -74,8 +74,8 @@ test("open answers a state, LOADED, and draws the queue tab in es and en, phone,
   }
   const es = await t.draw({ state: state(opened.answer.state) });
   const en = await t.draw({ lang: "en", state: state(opened.answer.state) });
-  for (const w of [/Tu cola de escucha/, /A continuación/, /Editar/, /Mi cola/, /Nuevos/, /Buscar/, /Empieza tu cola|SIGUE ESCUCHANDO/]) assert.ok(has(es.tree, w), String(w));
-  for (const w of [/Your listening queue/, /Up next/, /Edit/, /My queue/, /New/, /Search/]) assert.ok(has(en.tree, w), String(w));
+  for (const w of [/Tu cola de escucha/, /A continuación/, /Editar/, /Mi cola/, /Siguiendo/, /Buscar/, /Empieza tu cola|SIGUE ESCUCHANDO/]) assert.ok(has(es.tree, w), String(w));
+  for (const w of [/Your listening queue/, /Up next/, /Edit/, /My queue/, /Following/, /Search/]) assert.ok(has(en.tree, w), String(w));
   assert.equal(find(es.tree, (n) => n.type === "navigationBar" || n.type === "NavigationBar").length >= 1, true);
   assert.ok(has((await t.draw({ device: "tv", state: state(opened.answer.state) })).tree, /"type":"tabs"/));
 });
@@ -162,24 +162,59 @@ test("editing the queue: Editar shows up, down and remove; every answer carries 
   assert.deepEqual(keys(), ["k3", "k1"]);
 });
 
-test("Para agregar: up to 6 new episodes not in the queue, each with +; add queues it", async () => {
+const follow3 = (t, n = 3) => {
+  const fol = Array.from({ length: n }, (_, i) => ({ id: String(20 + i), title: "Show " + i, feedUrl: `https://f.example/${20 + i}.xml` }));
+  t.kino.storage.set("fol1", JSON.stringify(fol));
+  fol.forEach((f, i) => put(t, "feed:" + f.id, { at: Date.now(), data: Array.from({ length: 4 }, (_, k) => ep(10 * i + k, f.id)) }));
+  put(t, "seen1", Object.fromEntries(fol.map((f) => [f.id, 1e12])));
+};
+
+test("Nuevos de lo que sigues: follows + empty queue shows the latest of the cached feeds, 2 a show, no Para empezar", async () => {
   const t = await setup();
-  t.kino.storage.set("fol1", JSON.stringify([{ id: "9", title: "Nueve", feedUrl: "https://f.example/9.xml" }]));
-  put(t, "seen1", { 9: 0 });
-  put(t, "feed:9", { at: Date.now(), data: Array.from({ length: 9 }, (_, i) => ep(100 + i, "9")) });
-  put(t, "q1", [ep(100, "9")]);
+  follow3(t);
   const opened = (await t.send("open")).answer.state;
   const r = await t.draw({ state: state(opened) });
   assert.deepEqual(r.dropped, []);
-  assert.equal(find(r.tree, (n) => /^add-/.test(n.key || "")).length, 6);
-  assert.ok(has(r.tree, /Para agregar/));
-  const a = await t.send("add", { arg: "k101", state: state(opened) });
-  assert.deepEqual(a.dropped, []);
-  assert.ok(a.answer.state.rev);
-  assert.deepEqual(JSON.parse(t.kino.storage.get("q1")).map((e) => e.key), ["k100", "k101"]);
+  assert.ok(has(r.tree, /Nuevos de lo que sigues/));
+  assert.ok(!has(r.tree, /Para empezar/));
+  assert.ok(!has(r.tree, /Tu cola está vacía/));
+  assert.equal(find(r.tree, (n) => /^hadd-/.test(n.key || "")).length, 6, "2 of each of 3 shows");
+  assert.ok(find(r.tree, (n) => /^fs-\d/.test(n.key || "")).length >= 3, "followed shows row");
 });
 
-test("open with 100 followed: 12 feeds at most, rotating, none repeated, nothing asked of iTunes (Review Focus 3)", async () => {
+test("Nuevos de lo que sigues: queued and finished episodes are skipped; add queues it and redraws", async () => {
+  const t = await setup();
+  follow3(t, 1);
+  put(t, "q1", [ep(3, "20")]);
+  await t.kino.progress.set({ id: "20_k2", fraction: 1, doneAt: 0.95, title: "Ep 2" });
+  const opened = (await t.send("open")).answer.state;
+  const r = await t.draw({ state: state(opened) });
+  assert.deepEqual(r.dropped, []);
+  const adds = find(r.tree, (n) => /^hadd-/.test(n.key || ""));
+  assert.deepEqual(adds.map((n) => n.onTap.event.arg), ["k1", "k0"]);
+  const a = await t.send("addH", { arg: "k1", state: state(opened) });
+  assert.deepEqual(a.dropped, []);
+  assert.ok(a.answer.state.rev);
+  assert.deepEqual(JSON.parse(t.kino.storage.get("q1")).map((e) => e.key), ["k3", "k1"]);
+});
+
+test("Nuevos de lo que sigues: 20 follows stay far under 600 nodes, phone and TV; no follows + no queue keeps Para empezar", async () => {
+  const t = await setup();
+  follow3(t, 20);
+  const opened = (await t.send("open")).answer.state;
+  for (const over of [{}, { device: "tv" }]) {
+    const r = await t.draw({ ...over, state: state(opened) });
+    assert.deepEqual(r.dropped, []);
+    assert.ok(count(r.tree) < 400, "nodes: " + count(r.tree));
+  }
+  const fresh = await setup({ pod: { top: [] } });
+  const o2 = (await fresh.send("open")).answer.state;
+  const r2 = await fresh.draw({ state: state(o2) });
+  assert.ok(has(r2.tree, /Para empezar/));
+  assert.ok(!has(r2.tree, /Nuevos de lo que sigues/));
+});
+
+test("open with 100 followed: 6 feeds at most, rotating, none repeated, nothing asked of iTunes (Review Focus 3)", async () => {
   const feeds = {};
   const fol = Array.from({ length: 100 }, (_, i) => ({ id: String(1000 + i), title: "S" + i, feedUrl: `https://h${i}.example/feed.xml` }));
   fol.forEach((s, i) => (feeds[s.feedUrl] = rssOf(i)));
@@ -191,18 +226,18 @@ test("open with 100 followed: 12 feeds at most, rotating, none repeated, nothing
     const r = await t.send("open");
     assert.deepEqual(r.dropped, []);
     const got = t.net.asked.slice(before);
-    assert.ok(got.length <= 12 && got.length > 0, `open ${n}: ${got.length} feeds, rot1=${t.kino.storage.get("rot1")}`);
+    assert.ok(got.length <= 6 && got.length > 0, `open ${n}: ${got.length} feeds, rot1=${t.kino.storage.get("rot1")}`);
     assert.ok(got.length <= 60);
     assert.ok(got.every((u) => /^https:\/\/h\d+\.example\/feed\.xml$/.test(u)), "feeds only");
     seen.push(...got);
   }
   assert.ok(!t.net.asked.some((u) => u.includes("itunes") || u.includes("mzstatic") || u.includes("marketingtools")));
   assert.equal(new Set(seen).size, seen.length, "nothing repeats while rotating");
-  assert.ok(seen.length === 96);
+  assert.ok(seen.length === 48);
   // fresh caches are skipped
   const before = t.net.asked.length;
   await t.send("open");
-  assert.ok(t.net.asked.length - before <= 12);
+  assert.ok(t.net.asked.length - before <= 6);
 });
 
 test("a full queue of 200-char titles with 100 followed stays under 64 KB and 600 nodes, bar visible (Review Focus 5)", async () => {
@@ -242,7 +277,7 @@ test("an open that cannot read fails kindly with Reintentar, es and en; retry re
 
 test("tab switches keep the bottom bar; the other tabs draw something until Task 7", async () => {
   const t = await setup();
-  for (const tab of ["new", "search", "queue"]) {
+  for (const tab of ["following", "search", "queue"]) {
     const r = await t.send("tab", { value: tab }); // the bars send `value`, the buttons `arg`
     assert.deepEqual(r.dropped, []);
     assert.equal(r.answer.state.tab, tab);
@@ -252,7 +287,7 @@ test("tab switches keep the bottom bar; the other tabs draw something until Task
   }
   assert.equal((await t.send("tab", { arg: "zzz" })).answer.state, null);
   assert.equal((await t.send("tab", { value: "zzz" })).answer.state, null);
-  assert.equal((await t.send("tab", { arg: "new" })).answer.state.tab, "new");
+  assert.equal((await t.send("tab", { arg: "following" })).answer.state.tab, "following");
 });
 
 test("open against hung hosts ends well under Kino's 20 s and still draws the queue; the untried feeds come next", async () => {
@@ -316,47 +351,24 @@ const seedNew = (t, n = 4) => {
   put(t, "feed:9", { at: now, data: Array.from({ length: n }, (_, i) => ep(300 + i, "9", { date: now - (i === 0 ? 1000 : i === 1 ? DAY + 1000 : (i + 3) * DAY), show: "Nueve" })) });
 };
 
-test("Nuevos: episodes grouped by day (Hoy, Ayer, dates) with play and +, in es and en on every device", async () => {
+test("Siguiendo: the followed shows as covers (TV: rails), tap opens the show; none followed draws an empty state pointing to Buscar", async () => {
   const t = await setup();
   seedNew(t);
   const opened = (await t.send("open")).answer.state;
   for (const over of DEVICES) {
     for (const lang of ["es", "en"]) {
-      const r = await t.draw({ ...over, lang, state: state({ ...opened, tab: "new" }) });
+      const r = await t.draw({ ...over, lang, state: state({ ...opened, tab: "following" }) });
       assert.deepEqual(r.dropped, [], `${JSON.stringify(over)} ${lang}`);
-      assert.ok(has(r.tree, lang === "es" ? /Hoy/ : /Today/) && has(r.tree, lang === "es" ? /Ayer/ : /Yesterday/));
-      assert.ok(has(r.tree, /Ep 300/));
+      assert.ok(has(r.tree, /Nueve/) && has(r.tree, lang === "es" ? /Siguiendo/ : /Following/));
+      assert.ok(!has(r.tree, /Recientes|Nuevos/));
     }
   }
-  const phone = await t.draw({ state: state({ ...opened, tab: "new" }) });
-  assert.equal(find(phone.tree, (n) => /^nplay-/.test(n.key || "")).length, 4);
-  assert.equal(find(phone.tree, (n) => /^nadd-/.test(n.key || "")).length, 4);
-  const tv = await t.draw({ ...FOCUS, state: state({ ...opened, tab: "new" }) });
-  assert.ok(find(tv.tree, (n) => n.type === "titleCard" || n.type === "title-card").length === 4);
-  assert.ok(has(tv.tree, /focusData/));
-  assert.ok(!has((await t.draw({ device: "tv", state: state({ ...opened, tab: "new" }) })).tree, /focusData/), "focusData only with focusDetails");
-  const p = await t.send("playN", { arg: "k301", state: state({ ...opened, tab: "new" }) });
-  assert.deepEqual(p.dropped, []);
-  assert.equal(p.answer.go.play.ref, "ep:9:k301");
-  const s = JSON.parse(t.kino.storage.get("sess1"));
-  assert.deepEqual(s.refs, ["ep:9:k301"]);
-  assert.deepEqual(s.pending.map((e) => e.key), ["k302", "k303"]);
-  const a = await t.send("add", { arg: "k300", state: state({ ...opened, tab: "new" }) });
-  assert.deepEqual(a.dropped, []);
-  assert.ok(a.answer.state.rev);
-  assert.deepEqual(JSON.parse(t.kino.storage.get("q1")).map((e) => e.key), ["k300"]);
-  put(t, "q1", Array.from({ length: 50 }, (_, i) => ep(i + 1)));
-  const full = await t.send("add", { arg: "k302", state: state({ ...opened, tab: "new" }) });
-  assert.deepEqual(full.dropped, []);
-  assert.ok(full.answer.toast);
-});
-
-test("Nuevos with nothing followed or nothing new draws an empty state", async () => {
-  const t = await setup();
+  const fresh = await setup();
   for (const lang of ["es", "en"]) {
-    const r = await t.draw({ lang, state: state({ tab: "new", home: { at: 1 } }) });
+    const r = await fresh.draw({ lang, state: state({ tab: "following", home: { at: 1 } }) });
     assert.deepEqual(r.dropped, []);
     assert.ok(find(r.tree, (n) => n.type === "emptyState" || n.type === "empty-state").length >= 1);
+    assert.ok(has(r.tree, lang === "es" ? /Buscar/ : /Search/));
   }
 });
 
@@ -503,11 +515,11 @@ test("worst case: 200-char titles, 100 followed, 60 new, a 30-episode show, 25 r
   put(t, "q1", Array.from({ length: 50 }, (_, i) => ep(i + 1, "7", { title: long(i), show: "P".repeat(200) })));
   const show = { id: "1", title: long(1), author: "A".repeat(200), art: "https://img.example/a.jpg", feedUrl: "https://f.example/0.xml" };
   const list = Array.from({ length: 25 }, (_, i) => ({ id: String(500 + i), title: long(i), author: "A".repeat(200), art: "https://img.example/" + i + ".jpg" }));
-  const base = { tab: "new", home: { at: 1 }, show, results: { q: "x", list }, top: list };
+  const base = { tab: "following", home: { at: 1 }, show, results: { q: "x", list }, top: list };
   assert.ok(JSON.stringify(base).length < 64 * 1024);
   const route = { name: "podcast", params: { id: "1" } };
   for (const over of DEVICES) {
-    for (const tab of ["queue", "new", "search"]) {
+    for (const tab of ["queue", "following", "search"]) {
       for (const results of [true, false]) {
         const r = await t.draw({ ...over, state: state({ ...base, tab, ...(results ? {} : { results: undefined }) }) });
         assert.deepEqual(r.dropped, [], `${tab} ${JSON.stringify(over)}`);
