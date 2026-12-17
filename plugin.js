@@ -150,7 +150,152 @@ function countryOf(config, lang) {
   return m ? m[1].toUpperCase() : "US";
 }
 
-export { searchShows, lookupShow, topShows, countryOf, safeSet, readJson, TEXTS, t };
+// ---- 3. RSS reader (RSS 2.0 and Atom) -------------------------------------------------------------------------
+
+// shortcut: regex over the text, not a real XML parser; it reads the shapes podcast hosts publish, and a feed it cannot read
+// gives no episodes. Upgrade only if a real feed needs more.
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+function decodeEntities(s) {
+  return s.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi, (m, d, h, n) => {
+    if (n) return ENTITIES[n.toLowerCase()];
+    const code = d ? parseInt(d, 10) : parseInt(h, 16);
+    try {
+      return String.fromCodePoint(code);
+    } catch {
+      return m;
+    }
+  });
+}
+
+// Text with CDATA sections kept as they are and the rest entity-decoded.
+function textOf(raw) {
+  return raw
+    .split(/(<!\[CDATA\[[\s\S]*?\]\]>)/)
+    .map((part) => (part.startsWith("<![CDATA[") ? part.slice(9, -3) : decodeEntities(part)))
+    .join("")
+    .trim();
+}
+
+const esc = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// The text of the first <name>...</name> (a qualified name such as itunes:duration is matched whole), or "".
+function tagText(block, name) {
+  const m = new RegExp("<" + esc(name) + "(?=[\\s>/])[^>]*?(?:/>|>([\\s\\S]*?)</" + esc(name) + "\\s*>)", "i").exec(block);
+  return m && m[1] ? textOf(m[1]) : "";
+}
+
+// The attributes of every <name .../> or <name ...> tag, as objects.
+function tagAttrs(block, name) {
+  const out = [];
+  const re = new RegExp("<" + esc(name) + "(?=[\\s/>])([^>]*)>", "gi");
+  for (let m = re.exec(block); m; m = re.exec(block)) {
+    const attrs = {};
+    for (const a of m[1].matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attrs[a[1].toLowerCase()] = decodeEntities(a[2] !== undefined ? a[2] : a[3]).trim();
+    out.push(attrs);
+  }
+  return out;
+}
+
+function secsOf(text) {
+  const s = String(text || "").trim();
+  if (!/^\d+(?::\d+){0,2}(?:\.\d+)?$/.test(s)) return undefined;
+  const secs = s.split(":").reduce((acc, p) => acc * 60 + parseFloat(p), 0);
+  return secs > 0 ? Math.round(secs) : undefined;
+}
+
+// Complete <tag>...</tag> blocks only: a cut one (truncated feed) has no closing tag and is not matched.
+function blocksOf(xml, tag) {
+  return [...xml.matchAll(new RegExp("<" + tag + "(?=[\\s>])[^>]*>([\\s\\S]*?)</" + tag + "\\s*>", "gi"))].map((m) => m[1]);
+}
+
+function episodeOf(block, showId) {
+  let enc = tagAttrs(block, "enclosure").find((a) => a.url);
+  if (!enc) {
+    const link = tagAttrs(block, "link").find((a) => (a.rel || "").toLowerCase() === "enclosure" && a.href);
+    if (link) enc = { url: link.href, type: link.type };
+  }
+  const audio = enc ? https(enc.url) : "";
+  if (!audio.startsWith("https://")) return null;
+  const ep = {
+    key: keyOf(tagText(block, "guid") || tagText(block, "id") || enc.url),
+    showId: String(showId),
+    title: tagText(block, "title") || "-",
+    audio,
+    date: 0,
+  };
+  const mime = String(enc.type || "").trim();
+  if (mime) ep.mime = mime;
+  const secs = secsOf(tagText(block, "itunes:duration"));
+  if (secs) ep.secs = secs;
+  const when = Date.parse(tagText(block, "pubDate") || tagText(block, "published") || tagText(block, "updated") || tagText(block, "dc:date"));
+  if (Number.isFinite(when)) ep.date = when;
+  const art = https((tagAttrs(block, "itunes:image")[0] || {}).href);
+  if (art.startsWith("https://")) ep.art = art;
+  return ep;
+}
+
+// An xml text as { title?, art?, episodes }, never throwing: a feed it cannot read has no episodes.
+function parseFeed(xml, showId) {
+  try {
+    const text = String(xml || "");
+    const rss = blocksOf(text, "item");
+    const items = rss.length ? rss : blocksOf(text, "entry");
+    const first = text.search(/<(?:item|entry)(?=[\s>])/i);
+    const head = (first < 0 ? text : text.slice(0, first)).replace(/<image\b[\s\S]*?<\/image>/gi, "");
+    const out = { episodes: items.map((b) => episodeOf(b, showId)).filter(Boolean) };
+    const title = tagText(head, "title");
+    if (title) out.title = title;
+    const img = https((tagAttrs(head, "itunes:image")[0] || {}).href || tagText(text.slice(0, first < 0 ? text.length : first), "url") || tagText(head, "logo") || tagText(head, "icon"));
+    if (img.startsWith("https://")) out.art = img;
+    return out;
+  } catch {
+    return { episodes: [] };
+  }
+}
+
+// ---- 4. models (Episode, keyOf, feedOf) -----------------------------------------------------------------------
+
+const THIRTY_MIN = 30 * 60 * 1000;
+const FEED_EPISODES = 30;
+
+// Two FNV-1a 32-bit hashes (different seeds) in base36: short, stable and made of [A-Za-z0-9] only.
+function keyOf(guidOrUrl) {
+  const s = String(guidOrUrl || "");
+  let a = 0x811c9dc5;
+  let b = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    a = Math.imul(a ^ s.charCodeAt(i), 0x01000193) >>> 0;
+    b = Math.imul(b ^ s.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return a.toString(36) + b.toString(36);
+}
+
+// A show's newest episodes (30 at most). Fresh for 30 min; the stale copy answers when the feed does not; a feed that does
+// not answer and has no copy gives [].
+async function feedOf(show) {
+  const key = "feed:" + String(show && show.id);
+  const hit = readJson(key);
+  if (hit && Date.now() - hit.at < THIRTY_MIN) return hit.data;
+  const url = https(show && show.feedUrl);
+  if (url.startsWith("https://")) {
+    try {
+      const r = await kino.fetch(url, { headers: { "User-Agent": "KinoPodcast/" + VERSION }, maxBytes: 400000, timeoutMs: TIMEOUT_MS });
+      if (r.ok) {
+        const data = parseFeed(await r.text(), show.id).episodes.sort((x, y) => y.date - x.date).slice(0, FEED_EPISODES);
+        if (data.length) {
+          safeSet(key, JSON.stringify({ at: Date.now(), data }));
+          return data;
+        }
+      }
+    } catch {
+      /* the stale copy below */
+    }
+  }
+  return hit ? hit.data : [];
+}
+
+export { parseFeed, feedOf, keyOf, searchShows, lookupShow, topShows, countryOf, safeSet, readJson, TEXTS, t };
 
 export async function search(_query) {
   return { items: [] };

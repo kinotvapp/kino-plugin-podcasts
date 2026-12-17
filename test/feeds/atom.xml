@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Un Atom</title>
+  <logo>https://img.example/atom-logo.png</logo>
+  <entry>
+    <title type="html">Entrada B</title>
+    <id>tag:example,2025:b</id>
+    <published>2025-11-02T10:00:00Z</published>
+    <link rel="alternate" href="https://example.com/b"/>
+    <link rel="enclosure" href="http://cdn.example/b.mp3" type="audio/mpeg" length="5"/>
+  </entry>
+  <entry>
+    <title>Entrada A</title>
+    <id>tag:example,2025:a</id>
+    <updated>2025-10-01T10:00:00Z</updated>
+    <link rel="enclosure" type="audio/ogg" href="https://cdn.example/a.ogg"/>
+  </entry>
+  <entry>
+    <title>Sin enclosure</title>
+    <id>tag:example,2025:c</id>
+    <link rel="alternate" href="https://example.com/c"/>
+  </entry>
+</feed>
