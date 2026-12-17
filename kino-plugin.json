@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "apiVersion": 35,
   "entry": "plugin.js",
+  "icon": "icon.png",
   "description": "Podcasts de todo el mundo, gratis: busca, sigue tus programas y arma tu cola con el directorio abierto de Apple Podcasts",
   "author": "kinotvapp",
   "homepage": "https://github.com/kinotvapp/kino-plugin-podcasts",
