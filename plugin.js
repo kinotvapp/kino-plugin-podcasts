@@ -344,8 +344,17 @@ function itemOf(show) {
   return item;
 }
 
-// Task 5 fills this with Mi cola's shows.
-const queueItems = () => [];
+// Mi cola's shows as items, one per show (the episodes themselves play from the queue).
+function queueItems() {
+  const seen = new Set();
+  const out = [];
+  for (const e of queueList()) {
+    if (seen.has(e.showId)) continue;
+    seen.add(e.showId);
+    out.push(itemOf({ id: e.showId, title: e.show || e.title, art: e.art }));
+  }
+  return out;
+}
 
 export async function search(query) {
   const q = String((query && query.q) || "").trim();
@@ -408,8 +417,15 @@ function mimeOf(type) {
 export async function resolve(ref) {
   const m = /^ep:(\d{1,20}):([A-Za-z0-9_-]{1,64})$/.exec(String(ref || ""));
   if (!m) throw kino.error("not_found", "unknown ref " + String(ref).slice(0, 80));
-  const { list } = await episodesOf(m[1]);
-  const ep = list.find((e) => e.key === m[2]);
+  let ep;
+  try {
+    ep = (await episodesOf(m[1])).list.find((e) => e.key === m[2]);
+  } catch (e) {
+    ep = storedEp(String(ref)); // the feed does not answer: what Mi cola or the history kept still plays
+    if (!ep) throw e;
+  }
+  // An episode the feed's 30-newest window left behind still plays from what Mi cola, the session or the history kept.
+  ep = ep || storedEp(String(ref));
   if (!ep) throw kino.error("not_found", "episode not found", { userMessage: t("noAudio") });
   const stream = { url: ep.audio };
   const mime = mimeOf(ep.mime);
@@ -419,11 +435,240 @@ export async function resolve(ref) {
 
 export { parseFeed, feedOf, keyOf, searchShows, lookupShow, topShows, countryOf, safeSet, readJson, TEXTS, t };
 
-export async function upNext(_ctx) {
-  return { tracks: [] };
+// ---- 6. memory (queue, follows, history, session, pin) --------------------------------------------------------
+
+const QUEUE_MAX = 50;
+const FOLLOW_MAX = 100;
+const HIST_MAX = 30;
+const PENDING_MAX = 200;
+const isStr = (x) => typeof x === "string" && x.length > 0;
+const isEp = (x) => !!x && typeof x === "object" && isStr(x.key) && isStr(x.showId) && isStr(x.title);
+const isShow = (x) => !!x && typeof x === "object" && isStr(x.id) && isStr(x.title);
+const refOfEp = (e) => `ep:${e.showId}:${e.key}`;
+const same = (a, b) => a.showId === b.showId && a.key === b.key;
+
+// An episode as it is kept: small, with the show's title (for the queue's row and the entries) and the audio, so it still plays
+// after its feed has moved past it.
+function reduceEp(e, show) {
+  const o = { key: String(e.key), showId: String(e.showId), title: String(e.title).slice(0, 200), date: Number.isFinite(e.date) ? e.date : 0 };
+  const sh = String(e.show || show || "").slice(0, 200);
+  if (sh) o.show = sh;
+  if (isStr(e.art)) o.art = e.art;
+  if (e.secs > 0) o.secs = e.secs;
+  if (isStr(e.audio) && e.audio.length <= 1000) o.audio = e.audio;
+  if (isStr(e.mime)) o.mime = e.mime.slice(0, 100);
+  return o;
 }
 
-export async function playerEvent(_event) {}
+function listOf(key, ok, max) {
+  const v = readJson(key);
+  return Array.isArray(v) ? v.filter(ok).slice(0, max) : [];
+}
+const save = (key, list) => safeSet(key, JSON.stringify(list));
+
+const queueList = () => listOf("q1", isEp, QUEUE_MAX);
+const queueHas = (key) => queueList().some((e) => e.key === key);
+const queueTotalSecs = () => queueList().reduce((n, e) => n + (e.secs || 0), 0);
+
+// Appends; a full queue refuses the new one (50 at most) and an episode already there stays where it is.
+function queueAdd(ep, show) {
+  if (!isEp(ep)) return false;
+  const list = queueList();
+  if (list.some((e) => same(e, ep))) return true;
+  if (list.length >= QUEUE_MAX) return false;
+  return save("q1", [...list, reduceEp(ep, show)]);
+}
+
+function queueRemove(key) {
+  const list = queueList();
+  const rest = list.filter((e) => e.key !== key);
+  if (rest.length !== list.length) save("q1", rest);
+}
+
+// Moves an episode up (delta < 0) or down (delta > 0) by that many places, stopping at the ends.
+function queueMove(key, delta) {
+  const list = queueList();
+  const from = list.findIndex((e) => e.key === key);
+  if (from < 0) return;
+  const to = Math.max(0, Math.min(list.length - 1, from + Math.trunc(Number(delta) || 0)));
+  if (to === from) return;
+  list.splice(to, 0, ...list.splice(from, 1));
+  save("q1", list);
+}
+
+const following = () => listOf("fol1", isShow, FOLLOW_MAX);
+const seenMap = () => {
+  const v = readJson("seen1");
+  return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+};
+
+// A new follow counts as seen up to now, so only what comes out afterwards is new.
+function follow(show) {
+  if (!isShow(show)) return;
+  const slim = { id: String(show.id), title: String(show.title).slice(0, 200) };
+  if (isStr(show.author)) slim.author = show.author.slice(0, 200);
+  if (isStr(show.art)) slim.art = show.art;
+  if (isStr(show.feedUrl)) slim.feedUrl = show.feedUrl;
+  if (!(slim.id in seenMap())) markSeen(slim.id, Date.now());
+  save("fol1", [slim, ...following().filter((s) => s.id !== slim.id)].slice(0, FOLLOW_MAX));
+}
+
+function unfollow(id) {
+  save("fol1", following().filter((s) => s.id !== String(id)));
+  const seen = seenMap();
+  if (String(id) in seen) {
+    delete seen[String(id)];
+    save("seen1", seen);
+  }
+}
+
+function markSeen(id, date) {
+  const d = Number(date);
+  if (!Number.isFinite(d)) return;
+  const seen = seenMap();
+  seen[String(id)] = Math.max(d, Number(seen[String(id)]) || 0);
+  save("seen1", seen);
+}
+
+const isHist = (x) => !!x && typeof x === "object" && isEp(x.ep);
+const historyList = () => listOf("hist1", isHist, HIST_MAX);
+
+function recordPlayed(ep, pos) {
+  if (!isEp(ep)) return;
+  const entry = { ep: reduceEp(ep), at: Date.now() };
+  if (pos && pos.posMs >= 0) entry.posMs = pos.posMs;
+  if (pos && pos.durMs > 0) entry.durMs = pos.durMs;
+  save("hist1", [entry, ...historyList().filter((h) => !same(h.ep, ep))].slice(0, HIST_MAX));
+}
+
+// New episodes of the followed shows, from the cached feeds only (the screen refreshes them): newer than what was seen, not in
+// the queue or the history, newest first, once each.
+function newEpisodes() {
+  const seen = seenMap();
+  const skip = new Set([...queueList().map(refOfEp), ...historyList().map((h) => refOfEp(h.ep))]);
+  const out = [];
+  for (const s of following()) {
+    const hit = readJson("feed:" + s.id);
+    const list = hit && Array.isArray(hit.data) ? hit.data : [];
+    for (const e of list) {
+      if (!isEp(e) || !(e.date > (Number(seen[s.id]) || 0))) continue;
+      const ref = refOfEp(e);
+      if (skip.has(ref)) continue;
+      skip.add(ref);
+      out.push(reduceEp(e, s.title));
+    }
+  }
+  return out.sort((a, b) => b.date - a.date);
+}
+
+function startSession(s) {
+  if (!s) return;
+  safeSet("sess1", JSON.stringify({
+    kind: "list",
+    refs: (Array.isArray(s.refs) ? s.refs : []).slice(-PENDING_MAX),
+    pending: (Array.isArray(s.pending) ? s.pending : []).filter(isEp).slice(0, PENDING_MAX).map((e) => reduceEp(e)),
+    at: s.at,
+  }));
+}
+
+function readSession() {
+  const s = readJson("sess1");
+  return s && typeof s === "object" && Array.isArray(s.refs) && Array.isArray(s.pending) ? s : null;
+}
+
+const pinAsked = () => readJson("pin1") === 1;
+const setPinAsked = () => safeSet("pin1", "1");
+
+// The episode a ref names, as Mi cola, the history, the session's pending list or a cached feed kept it; undefined if none did.
+function storedEp(ref) {
+  const m = /^ep:(\d{1,20}):([A-Za-z0-9_-]{1,64})$/.exec(String(ref || ""));
+  if (!m) return undefined;
+  const at = (e) => isEp(e) && e.showId === m[1] && e.key === m[2];
+  return (
+    queueList().find(at) ||
+    (historyList().find((h) => at(h.ep)) || {}).ep ||
+    (readSession() || { pending: [] }).pending.find(at) ||
+    ((readJson("feed:" + m[1]) || {}).data || []).find(at)
+  );
+}
+
+export { queueList, queueAdd, queueRemove, queueMove, queueTotalSecs, queueHas, follow, unfollow, following, markSeen, newEpisodes, recordPlayed, historyList, startSession, readSession, pinAsked, setPinAsked };
+
+// ---- 7. queue (upNext, playerEvent) ---------------------------------------------------------------------------
+
+const UPNEXT_MAX = 50;
+const DONE_AT = 0.95;
+
+function entryOf(e) {
+  const o = { ref: refOfEp(e), title: e.title };
+  if (e.show) o.artist = e.show;
+  if (e.art) o.still = e.art;
+  if (e.secs) o.runtimeMinutes = Math.max(1, Math.min(1000, Math.round(e.secs / 60)));
+  return o;
+}
+
+// What plays when Kino's queue runs out. The saved list counts only when `current` is one of its episodes, so an old list never
+// comes back on its own. Never asks iTunes and never throws.
+export async function upNext({ current } = {}) {
+  try {
+    const ref = String((current && current.ref) || "");
+    if (!ref) return { tracks: [] };
+    const s = readSession();
+    const mine = !!s && s.refs.includes(ref);
+    const deliver = (eps, base) => {
+      startSession({ ...base, refs: [...base.refs, ...eps.map(refOfEp)], at: Date.now() });
+      return { tracks: eps.map(entryOf) };
+    };
+    if (mine && s.pending.length) return deliver(s.pending.slice(0, UPNEXT_MAX), { ...s, pending: s.pending.slice(UPNEXT_MAX) });
+    if (kino.config.get("autoplay") === false) return { tracks: [] };
+    const skip = new Set([ref, ...(mine ? s.refs : [])]);
+    const fresh = newEpisodes().filter((e) => !skip.has(refOfEp(e))).slice(0, UPNEXT_MAX);
+    if (!fresh.length) return { tracks: [] };
+    return deliver(fresh, { refs: mine ? s.refs : [ref], pending: [] });
+  } catch (e) {
+    kino.log("upNext failed: " + (e && e.message));
+    return { tracks: [] };
+  }
+}
+
+// The episode behind a ref: what is kept of it, else a bare one made from the ref and the title.
+function knownEp(ref, title) {
+  const m = /^ep:(\d{1,20}):([A-Za-z0-9_-]{1,64})$/.exec(String(ref || ""));
+  if (!m) return null;
+  const found = storedEp(ref);
+  return found ? reduceEp(found) : { key: m[2], showId: m[1], title: String(title || m[2]).slice(0, 200), date: 0 };
+}
+
+// trackChanged: the new episode goes to the history and the one before it, if it was in Mi cola, leaves it (that is the
+// "listened" signal). A context with position and duration (only a visible player has them) saves the progress card and, from
+// 95 %, takes the episode off Mi cola. Never throws.
+export async function playerEvent(event, ctx) {
+  try {
+    if (event && event.type === "trackChanged" && event.track) {
+      const ep = knownEp(event.track.ref, event.track.title);
+      if (ep) {
+        const prev = historyList()[0];
+        recordPlayed(ep);
+        if (prev && !same(prev.ep, ep)) queueRemove(prev.ep.key);
+      }
+    }
+    const pos = Number(ctx && ctx.positionMs);
+    const dur = Number(ctx && ctx.durationMs);
+    const ep = ctx && ctx.positionMs != null && ctx.durationMs != null && Number.isFinite(pos) && Number.isFinite(dur) && dur > 0 ? knownEp(ctx.ref || (event && event.track && event.track.ref)) : null;
+    if (ep) {
+      const fraction = Math.min(1, Math.max(0, pos / dur));
+      if (kino.progress && typeof kino.progress.set === "function") {
+        const card = { id: `${ep.showId}_${ep.key}`, fraction, title: ep.title, resume: { ref: refOfEp(ep) } };
+        if (ep.show) card.label = ep.show.slice(0, 80);
+        await kino.progress.set(card);
+      }
+      if (fraction >= DONE_AT) queueRemove(ep.key);
+    }
+  } catch (e) {
+    kino.log("playerEvent failed: " + (e && e.message));
+  }
+  return null;
+}
 
 export async function screenEvent(_ev) {
   return {};
