@@ -129,8 +129,8 @@ const showsOf = (list) => (Array.isArray(list) ? list : []).map(showOf).filter(B
 async function searchShows(text, { cc } = {}) {
   const term = String(text || "").trim().slice(0, 100);
   if (!term) return [];
-  const country = String(cc || "US").toUpperCase();
-  const url = ITUNES + "search?media=podcast&entity=podcast&term=" + encodeURIComponent(term) + "&country=" + encodeURIComponent(country);
+  const country = cc === "" ? "" : String(cc || "US").toUpperCase(); // cc "" searches the whole directory
+  const url = ITUNES + "search?media=podcast&entity=podcast&term=" + encodeURIComponent(term) + (country ? "&country=" + encodeURIComponent(country) : "");
   const key = "it1:" + hashOf(term.toLowerCase() + "|" + country) + term.length;
   return cached(key, url, (j) => showsOf(j.results));
 }
@@ -154,9 +154,19 @@ async function topShows(cc) {
 const TEXTS = {
   es: {
     unavailable: "No pudimos cargar los podcasts ahora. Intenta de nuevo en un momento.",
+    rowQueue: "Mi cola",
+    rowTop: "Top en {country}",
+    noEpisodes: "Este podcast no tiene episodios disponibles ahora.",
+    noAudio: "No encontramos el audio de este episodio.",
+    episode: "Episodio {n}",
   },
   en: {
     unavailable: "We couldn't load the podcasts right now. Try again in a moment.",
+    rowQueue: "My queue",
+    rowTop: "Top in {country}",
+    noEpisodes: "This podcast has no episodes available right now.",
+    noAudio: "We couldn't find this episode's audio.",
+    episode: "Episode {n}",
   },
 };
 
@@ -319,27 +329,95 @@ async function feedOf(show) {
   return hit ? hit.data : [];
 }
 
-export { parseFeed, feedOf, keyOf, searchShows, lookupShow, topShows, countryOf, safeSet, readJson, TEXTS, t };
+// ---- 5. catalog (search, home, browse, episodes, resolve) -----------------------------------------------------
 
-export async function search(_query) {
-  return { items: [] };
+const COUNTRY_NAMES = {
+  CO: ["Colombia", "Colombia"], MX: ["México", "Mexico"], AR: ["Argentina", "Argentina"], ES: ["España", "Spain"], CL: ["Chile", "Chile"],
+  PE: ["Perú", "Peru"], VE: ["Venezuela", "Venezuela"], EC: ["Ecuador", "Ecuador"], US: ["Estados Unidos", "United States"], BR: ["Brasil", "Brazil"],
+};
+const countryName = (cc) => (COUNTRY_NAMES[cc] || [cc, cc])[String(kino.lang || "").toLowerCase().startsWith("es") ? 0 : 1];
+
+function itemOf(show) {
+  const item = { id: show.id, ref: "pod:" + show.id, kind: "podcast", title: show.title };
+  if (show.author) item.artist = show.author;
+  if (show.art) item.poster = show.art;
+  return item;
+}
+
+// Task 5 fills this with Mi cola's shows.
+const queueItems = () => [];
+
+export async function search(query) {
+  const q = String((query && query.q) || "").trim();
+  if (!q) return { items: [] };
+  let shows = await searchShows(q, { cc: countryOf(kino.config, kino.lang) });
+  if (!shows.length) shows = await searchShows(q, { cc: "" });
+  return { items: shows.map(itemOf) };
 }
 
 export async function home() {
-  return { rows: [] };
+  const cc = countryOf(kino.config, kino.lang);
+  const rows = [];
+  const mine = queueItems();
+  if (mine.length) rows.push({ id: "queue", title: t("rowQueue"), items: mine });
+  const top = await topShows(cc);
+  if (top.length) rows.push({ id: "top", title: t("rowTop", { country: countryName(cc) }), ref: "top:" + cc, items: top.map(itemOf) });
+  return rows;
 }
 
-export async function browse(_ref, _cursor) {
-  return { items: [] };
+export async function browse(ref, _cursor) {
+  const s = String(ref || "");
+  const top = /^top:([A-Za-z]{2})$/.exec(s);
+  if (top) return { items: (await topShows(top[1])).map(itemOf) };
+  if (s.startsWith("q:") && s.trim().length > 2) return { items: (await searchShows(s.slice(2), { cc: "" })).map(itemOf) };
+  throw kino.error("not_found", "not a browse ref: " + s.slice(0, 80));
 }
 
-export async function episodes(_ref) {
-  return { episodes: [] };
+async function episodesOf(id) {
+  const show = await lookupShow(id); // a ref carries only the id, and the Top has no feedUrl: the lookup (cached) gives it
+  if (!show) throw kino.error("not_found", "unknown podcast " + id, { userMessage: t("noEpisodes") });
+  return { show, list: await feedOf(show) };
 }
 
-export async function resolve(_ref) {
-  throw Object.assign(new Error("not_found"), { code: "not_found" });
+export async function episodes(ref) {
+  const m = /^pod:(\d{1,20})$/.exec(String(ref || ""));
+  if (!m) throw kino.error("not_found", "not a podcast ref: " + String(ref).slice(0, 80));
+  const { show, list } = await episodesOf(m[1]);
+  if (!list.length) throw kino.error("not_found", "no episodes in " + m[1], { userMessage: t("noEpisodes") });
+  const series = { title: show.title };
+  if (show.art) series.poster = show.art;
+  return {
+    series,
+    // Newest first, numbered oldest first: the newest has the highest number (as Zeno FM does).
+    episodes: list.map((e, i) => {
+      const ep = { season: 1, number: list.length - i, ref: `ep:${show.id}:${e.key}`, title: e.title.slice(0, 200) };
+      const still = e.art || show.art;
+      if (still) ep.still = still;
+      if (e.secs) ep.runtimeMinutes = Math.max(1, Math.min(1000, Math.round(e.secs / 60)));
+      return ep;
+    }),
+  };
 }
+
+const MIMES = { "audio/x-m4a": "audio/mp4", "audio/m4a": "audio/mp4", "audio/mp3": "audio/mpeg", "audio/x-mp3": "audio/mpeg", "audio/aacp": "audio/aac" };
+function mimeOf(type) {
+  const m = String(type || "").split(";")[0].trim().toLowerCase();
+  return /^audio\/[a-z0-9.+-]+$/.test(m) ? MIMES[m] || m : undefined;
+}
+
+export async function resolve(ref) {
+  const m = /^ep:(\d{1,20}):([A-Za-z0-9_-]{1,64})$/.exec(String(ref || ""));
+  if (!m) throw kino.error("not_found", "unknown ref " + String(ref).slice(0, 80));
+  const { list } = await episodesOf(m[1]);
+  const ep = list.find((e) => e.key === m[2]);
+  if (!ep) throw kino.error("not_found", "episode not found", { userMessage: t("noAudio") });
+  const stream = { url: ep.audio };
+  const mime = mimeOf(ep.mime);
+  if (mime) stream.mime = mime;
+  return stream;
+}
+
+export { parseFeed, feedOf, keyOf, searchShows, lookupShow, topShows, countryOf, safeSet, readJson, TEXTS, t };
 
 export async function upNext(_ctx) {
   return { tracks: [] };
