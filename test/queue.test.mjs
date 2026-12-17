@@ -66,8 +66,8 @@ test("an answer never passes 50", async () => {
   const p = await followed();
   p.startSession({ kind: "list", refs: [R(1)], pending: Array.from({ length: 80 }, (_, i) => ep(i + 2)), at: 1 });
   const out = await p.upNext({ current: { ref: R(1) } });
-  assert.equal(out.tracks.length, 50);
-  assert.equal(p.readSession().pending.length, 0); // the session keeps 50 pending at most
+  assert.equal(out.tracks.length, 30); // the session keeps 30 pending at most
+  assert.equal(p.readSession().pending.length, 0);
   feed(p, "7", Array.from({ length: 30 }, (_, i) => ep(100 + i)));
   p.follow({ id: "8", title: "Ocho" });
   p.kino.storage.set("seen1", JSON.stringify({ 7: 0, 8: 0 }));
@@ -118,6 +118,12 @@ test("progress is set only with a position; from 95% the episode leaves Mi cola"
 test("a refused progress.set never skips taking a finished episode off Mi cola", async () => {
   const p = await plugin();
   p.queueAdd(ep(1));
-  await p.playerEvent({ type: "x" }, { ref: R(1), positionMs: 99000, durationMs: 100000, title: "x".repeat(300) });
+  const real = globalThis.kino;
+  globalThis.kino = { ...real, progress: { set: async () => { throw new Error("refused"); } } };
+  try {
+    assert.equal(await p.playerEvent({ type: "x" }, { ref: R(1), positionMs: 99000, durationMs: 100000 }), null);
+  } finally {
+    globalThis.kino = real;
+  }
   assert.ok(!p.queueHas("k1"));
 });

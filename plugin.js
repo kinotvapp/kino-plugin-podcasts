@@ -440,7 +440,8 @@ export { parseFeed, feedOf, keyOf, searchShows, lookupShow, topShows, countryOf,
 const QUEUE_MAX = 50;
 const FOLLOW_MAX = 100;
 const HIST_MAX = 30;
-const PENDING_MAX = 50;
+const PENDING_MAX = 30;
+const REFS_MAX = 100; // refs of the session kept
 const URL_MAX = 150; // art and feed addresses longer than this are dropped, so the user keys stay small
 const isStr = (x) => typeof x === "string" && x.length > 0;
 const isEp = (x) => !!x && typeof x === "object" && isStr(x.key) && isStr(x.showId) && isStr(x.title);
@@ -456,6 +457,7 @@ function reduceEp(e, show) {
   if (sh) o.show = sh;
   if (isStr(e.art) && e.art.length <= URL_MAX) o.art = e.art;
   if (e.secs > 0) o.secs = e.secs;
+  // shortcut: a tracking URL longer than 400 characters is not kept, so that episode resolves only from the feed's 30-episode window.
   if (isStr(e.audio) && e.audio.length <= 400) o.audio = e.audio;
   if (isStr(e.mime)) o.mime = e.mime.slice(0, 40);
   return o;
@@ -506,8 +508,8 @@ const seenMap = () => {
 // A new follow counts as seen up to now, so only what comes out afterwards is new.
 function follow(show) {
   if (!isShow(show)) return;
-  const slim = { id: String(show.id), title: String(show.title).slice(0, 100) };
-  if (isStr(show.author)) slim.author = show.author.slice(0, 60);
+  const slim = { id: String(show.id), title: String(show.title).slice(0, 80) };
+  if (isStr(show.author)) slim.author = show.author.slice(0, 40);
   if (isStr(show.art) && show.art.length <= URL_MAX) slim.art = show.art;
   if (isStr(show.feedUrl) && show.feedUrl.length <= 200) slim.feedUrl = show.feedUrl;
   if (!(slim.id in seenMap())) markSeen(slim.id, Date.now());
@@ -566,7 +568,7 @@ function startSession(s) {
   if (!s) return;
   safeSet("sess1", JSON.stringify({
     kind: "list",
-    refs: (Array.isArray(s.refs) ? s.refs : []).slice(-100),
+    refs: (Array.isArray(s.refs) ? s.refs : []).slice(-REFS_MAX),
     pending: (Array.isArray(s.pending) ? s.pending : []).filter(isEp).slice(0, PENDING_MAX).map((e) => reduceEp(e)),
     at: s.at,
   }));

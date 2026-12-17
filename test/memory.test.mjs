@@ -147,16 +147,17 @@ test("resolve: a stored episode without an https audio is not a hit", async () =
   await assert.rejects(ok.resolve("ep:7:k1"), { code: "not_found" });
 });
 
-test("worst case: the user keys stay under 180 KB (256 KB is the whole storage)", async () => {
+test("worst case: the user keys stay under 200 KB in UTF-8 bytes (256 KB is the whole storage)", async () => {
+  const WIDE = "ñá😀".repeat(70); // 2- and 4-byte characters, over every title cap
   const p = await plugin();
-  const big = (n, showId) => ep(n, showId, { title: "T".repeat(200), show: "S".repeat(200), art: "https://a.example/" + "a".repeat(130), audio: "https://c.example/" + "b".repeat(380), mime: "m".repeat(100) });
+  const big = (n, showId) => ep(n, showId, { title: WIDE, show: WIDE, art: "https://a.example/" + "a".repeat(130), audio: "https://c.example/" + "b".repeat(380), mime: "m".repeat(100) });
   for (let i = 1; i <= 50; i++) p.queueAdd(big(i, "7"));
   for (let i = 100; i < 130; i++) p.recordPlayed(big(i, "8"));
-  for (let i = 1; i <= 100; i++) p.follow({ id: String(1000 + i), title: "T".repeat(200), author: "A".repeat(200), art: "https://a.example/" + "a".repeat(130), feedUrl: "https://f.example/" + "f".repeat(180) });
+  for (let i = 1; i <= 100; i++) p.follow({ id: String(1000 + i), title: WIDE, author: WIDE, art: "https://a.example/" + "a".repeat(130), feedUrl: "https://f.example/" + "f".repeat(180) });
   p.startSession({ refs: Array.from({ length: 500 }, (_, i) => `ep:9:${"r".repeat(20)}${i}`), pending: Array.from({ length: 500 }, (_, i) => big(200 + i, "9")), at: 1 });
   assert.equal(p.queueList().length, 50);
   assert.equal(p.following().length, 100);
-  assert.equal(p.readSession().pending.length, 50);
-  const size = ["q1", "fol1", "seen1", "hist1", "sess1", "pin1"].reduce((n, k) => n + (p.kino.storage.get(k) || "").length, 0);
-  assert.ok(size < 180 * 1024, "user keys are " + size + " " + ["q1", "fol1", "seen1", "hist1", "sess1"].map((k) => k + ":" + (p.kino.storage.get(k) || "").length));
+  assert.equal(p.readSession().pending.length, 30);
+  const size = ["q1", "fol1", "seen1", "hist1", "sess1", "pin1"].reduce((n, k) => n + Buffer.byteLength(p.kino.storage.get(k) || ""), 0);
+  assert.ok(size < 200 * 1024, "user keys are " + size + " " + ["q1", "fol1", "seen1", "hist1", "sess1"].map((k) => k + ":" + Buffer.byteLength(p.kino.storage.get(k) || "")).join(" "));
 });
