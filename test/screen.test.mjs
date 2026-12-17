@@ -566,3 +566,44 @@ test("«Para empezar» goes away with a follow or a queued episode; a failing To
   assert.deepEqual(r.dropped, []);
   assert.ok(has(r.tree, /Para empezar/) && has(r.tree, /Noticias/) && !has(r.tree, /No pudimos/));
 });
+
+test("country chip: visible in Buscar and «Para empezar»; choosing saves config, reloads the Top and re-runs the search; Automático restores; menus hold <= 8", async () => {
+  const t = await setup({ pod: { top: [1, 2, 3].map(topRaw), search: [raw(5)] } });
+  const opened = await t.send("open");
+  const tab = await t.send("tab", { arg: "search", state: state(opened.answer.state) });
+  for (const over of DEVICES) for (const lang of ["es", "en"]) {
+    for (const s of [opened.answer.state, { ...tab.answer.state, tab: "search" }]) {
+      const r = await t.draw({ ...over, lang, state: state(s) });
+      assert.deepEqual(r.dropped, [], `${JSON.stringify(over)} ${lang}`);
+      assert.ok(has(r.tree, /Colombia/));
+    }
+  }
+  const seen = new Set();
+  let arg = "";
+  for (let i = 0; i < 5 && arg !== null; i++) {
+    const m = await t.send("country", { arg, state: state(tab.answer.state) });
+    assert.deepEqual(m.dropped, []);
+    const items = m.answer.menu.items;
+    assert.ok(items.length <= 8);
+    for (const it of items) seen.add(it.onTap.event.arg);
+    const more = items.find((it) => /^more/.test(it.onTap.event.arg));
+    arg = more ? more.onTap.event.arg : null;
+  }
+  assert.equal([...seen].filter((x) => !/^more|^auto$/.test(x)).length, 19);
+  assert.ok(seen.has("auto"));
+  const s1 = { ...tab.answer.state, tab: "search" };
+  const before = t.net.asked.length;
+  const mx = await t.send("country", { arg: "MX", state: state({ ...s1, results: { q: "x", list: [], failed: false } }) });
+  assert.deepEqual(mx.dropped, []);
+  assert.deepEqual(mx.answer.config, { country: "MX" });
+  assert.equal(mx.answer.state.cc, "MX");
+  const asked = t.net.asked.slice(before);
+  assert.ok(asked.some((u) => u.includes("/mx/podcasts/top/25")));
+  assert.ok(asked.some((u) => /country=MX/.test(u) && u.includes("/search")));
+  assert.ok(has((await t.draw({ state: state({ ...s1, ...mx.answer.state }) })).tree, /México/));
+  const auto = await t.send("country", { arg: "auto", state: state({ ...s1, cc: "MX" }) });
+  assert.deepEqual(auto.answer.config, { country: "auto" });
+  assert.equal(auto.answer.state.cc, "CO");
+  const bad = await t.send("country", { arg: "ZZ", state: state(s1) });
+  assert.ok(!bad.answer.config && !bad.answer.state);
+});

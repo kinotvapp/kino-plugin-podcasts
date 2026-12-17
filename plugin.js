@@ -344,7 +344,10 @@ async function feedOf(show, timeoutMs = TIMEOUT_MS) {
 const COUNTRY_NAMES = {
   CO: ["Colombia", "Colombia"], MX: ["México", "Mexico"], AR: ["Argentina", "Argentina"], ES: ["España", "Spain"], CL: ["Chile", "Chile"],
   PE: ["Perú", "Peru"], VE: ["Venezuela", "Venezuela"], EC: ["Ecuador", "Ecuador"], US: ["Estados Unidos", "United States"], BR: ["Brasil", "Brazil"],
+  UY: ["Uruguay", "Uruguay"], BO: ["Bolivia", "Bolivia"], PY: ["Paraguay", "Paraguay"], CR: ["Costa Rica", "Costa Rica"], DO: ["República Dominicana", "Dominican Republic"],
+  GT: ["Guatemala", "Guatemala"], PA: ["Panamá", "Panama"], SV: ["El Salvador", "El Salvador"], HN: ["Honduras", "Honduras"],
 };
+const COUNTRY_CODES = Object.keys(COUNTRY_NAMES); // the manifest's `country` options, in order
 const countryName = (cc) => (COUNTRY_NAMES[cc] || [cc, cc])[String(kino.lang || "").toLowerCase().startsWith("es") ? 0 : 1];
 
 function itemOf(show) {
@@ -816,7 +819,7 @@ async function openHome(state) {
     let start;
     if (firstRun()) {
       try {
-        start = (await topShows(countryNow())).slice(0, START_MAX).map(slimShow);
+        start = (await topShows(countryNow(state))).slice(0, START_MAX).map(slimShow);
       } catch (e) {
         kino.log("start top failed: " + (e && e.message));
       }
@@ -828,7 +831,7 @@ async function openHome(state) {
   }
 }
 
-const BUSY_EVENTS = ["open", "retry", "tab", "search", "show", "follow", "cat"];
+const BUSY_EVENTS = ["open", "retry", "tab", "search", "show", "follow", "cat", "country"];
 const START_MAX = 9;
 const firstRun = () => !queueList().length && !following().length;
 // [label es, label en, search term es, search term en]
@@ -844,21 +847,22 @@ function slimShow(s) {
   return o;
 }
 
-const countryNow = () => countryOf(kino.config, kino.lang);
+// The state's cc wins: kino.config may still hold the old value right after the setting changes.
+const countryNow = (state) => (state && typeof state.cc === "string" && state.cc ? state.cc : countryOf(kino.config, kino.lang));
 const typedText = (e) => String(e.value || e.arg || (e.state && e.state.inputs && e.state.inputs.q) || "").replace(/\s+/g, " ").trim().slice(0, 100);
 
-async function loadTop() {
+async function loadTop(state) {
   try {
-    return { top: (await topShows(countryNow())).slice(0, RESULTS_MAX).map(slimShow), topFailed: false };
+    return { top: (await topShows(countryNow(state))).slice(0, RESULTS_MAX).map(slimShow), topFailed: false };
   } catch (err) {
     kino.log("top failed: " + (err && err.message));
     return { topFailed: true };
   }
 }
 
-async function runSearch(text) {
+async function runSearch(text, state) {
   try {
-    let list = await searchShows(text, { cc: countryNow() });
+    let list = await searchShows(text, { cc: countryNow(state) });
     const world = !list.length;
     if (world) list = await searchShows(text, { cc: "" });
     return { state: { results: { q: text, list: list.slice(0, RESULTS_MAX).map(slimShow), world: world && list.length > 0 } } };
@@ -920,17 +924,44 @@ async function handleEvent(ev) {
     case "tab": {
       const id = String(e.arg || e.value || ""); // buttons send arg, the bars send value
       if (!SCREEN_TABS.includes(id)) return null;
-      return { state: { tab: id, ...(id === "search" && !state.top ? await loadTop() : {}) } };
+      return { state: { tab: id, ...(id === "search" && !state.top ? await loadTop(state) : {}) } };
     }
     case "search": {
       const text = typedText(e);
-      return text ? runSearch(text) : { state: { results: false } }; // an empty submit brings the Top back
+      return text ? runSearch(text, state) : { state: { results: false } }; // an empty submit brings the Top back
     }
     case "cat": {
       const c = CATS.find((x) => x[2] === arg || x[3] === arg);
       if (!c) return null;
-      const r = await runSearch(c[String(kino.lang || "").toLowerCase().startsWith("es") ? 2 : 3]);
+      const r = await runSearch(c[String(kino.lang || "").toLowerCase().startsWith("es") ? 2 : 3], state);
       return { state: { tab: "search", ...r.state } };
+    }
+    case "country": {
+      const more = /^more(\d*)$/.exec(arg);
+      if (!arg || more) {
+        // A menu keeps 8 items: Automático + 6 countries + "more"; then 7 + "more" each; the last page holds the rest.
+        const one = (c) => ({ label: COUNTRY_NAMES[c][0], labelEn: COUNTRY_NAMES[c][1], icon: "language", onTap: { event: "country", arg: c } });
+        const page = more ? Number(more[1] || 1) : 0;
+        const from = page ? 6 + (page - 1) * 7 : 0;
+        const list = COUNTRY_CODES.slice(from, from + (page ? 7 : 6));
+        const next = from + list.length < COUNTRY_CODES.length ? [{ ...tw("Más países…", "More countries…", "label"), icon: "expand_more", onTap: { event: "country", arg: "more" + (page + 1) } }] : [];
+        const auto = page ? [] : [{ ...tw("Automático", "Automatic", "label"), icon: "language", onTap: { event: "country", arg: "auto" } }];
+        return { menu: { title: "País", titleEn: "Country", items: [...auto, ...list.map(one), ...next] } };
+      }
+      if (arg !== "auto" && !COUNTRY_CODES.includes(arg)) return null;
+      const cc = arg === "auto" ? countryOf({ get: () => "auto" }, kino.lang) : arg;
+      const next = { ...state, cc };
+      const patch = { cc };
+      if (state.tab === "search" || Array.isArray(state.top)) Object.assign(patch, { top: false }, await loadTop(next));
+      if (firstRun()) {
+        try {
+          patch.start = (await topShows(cc)).slice(0, START_MAX).map(slimShow);
+        } catch (err) {
+          kino.log("start top failed: " + (err && err.message));
+        }
+      }
+      if (state.results && state.results.q) Object.assign(patch, (await runSearch(state.results.q, next)).state);
+      return { state: patch, config: { country: arg } };
     }
     case "show": {
       const found = [...(Array.isArray(state.start) ? state.start : []), ...(state.results && Array.isArray(state.results.list) ? state.results.list : []), ...(Array.isArray(state.top) ? state.top : []), ...following()].find((x) => x && String(x.id) === arg);
@@ -1008,6 +1039,9 @@ const minutes = (secs) => {
   const m = Math.max(1, Math.round(secs / 60));
   return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0") + " min";
 };
+const countryChip = (state, key) => ({ type: "Row", key: key + "Row", children: [
+  { type: "TextButton", key, icon: "language", labelText: countryName(countryNow(state)) + " ▾", labelTextEn: countryName(countryNow(state)) + " ▾", onPressed: { event: "country" } },
+] });
 const heading = (key, es, en) => ({ type: "Text", key, style: "h5", bold: true, ...tw(es, en) });
 const subOf = (e) => [e.show, e.secs > 0 ? minutes(e.secs) : ""].filter(Boolean).join(" · ");
 
@@ -1105,10 +1139,11 @@ function suggestSection() {
 function startSection(state, L) {
   if (!firstRun()) return [];
   const es = String(kino.lang || "").toLowerCase().startsWith("es");
-  const cc = countryName(countryNow());
+  const cc = countryName(countryNow(state));
   const top = Array.isArray(state.start) ? state.start.slice(0, START_MAX) : [];
   return [
     heading("startTitle", "Para empezar", "Get started"),
+    countryChip(state, "startCountry"),
     ...(top.length ? [
       { type: "Text", key: "startTop", style: "label", bold: true, color: "muted", ...tw(`Lo más escuchado en ${cc}`, `Top in ${cc}`) },
       ...(L.tv ? showList("st", top, L) : [{ type: "GridView", key: "startGrid", columns: { compact: 3, medium: 4, expanded: 6 }, gap: 12, children: top.map((s, i) => coverCell("st", s, i)) }]),
@@ -1224,6 +1259,7 @@ function searchBody(state, L) {
   const out = [
     heading("searchTitle", "Buscar", "Search"),
     { type: "TextField", key: "q", kind: "search", maxLength: 100, ...tw("Nombre del podcast", "Podcast name", "hintText"), onSubmitted: press("search") },
+    countryChip(state, "searchCountry"),
   ];
   if (r) {
     if (r.failed) return [...out, { type: "Column", key: "sFailed", gap: 12, crossAxisAlignment: "center", padding: 16, children: [
@@ -1235,7 +1271,7 @@ function searchBody(state, L) {
       ...(r.world ? [{ type: "Text", key: "worldNote", style: "caption", color: "muted", ...tw("No hay en tu país; estos son de todo el mundo.", "None in your country; these are from around the world.") }] : []),
       ...showList("res", r.list, L)];
   }
-  const cc = countryName(countryNow());
+  const cc = countryName(countryNow(state));
   out.push(heading("topTitle", `Top en ${cc}`, `Top in ${cc}`));
   if (!Array.isArray(state.top)) {
     return [...out, { type: "Column", key: "topLoad", gap: 12, crossAxisAlignment: "center", padding: 16, children: [
