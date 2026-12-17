@@ -93,3 +93,46 @@ test("countryOf: setting wins, else the language region, else US", async () => {
   assert.equal(p.countryOf(cfg("auto"), "en"), "US");
   assert.equal(p.countryOf(undefined, "pt_BR"), "BR");
 });
+
+const cacheOf = (p, prefix) => p.kino.storage.keys().filter((k) => k.startsWith(prefix));
+
+test("caches are bounded per family, drop the oldest, and store no raw iTunes JSON", async () => {
+  const raw = { ...RAW[0], collectionViewUrl: "https://podcasts.apple.com/raw" };
+  const f = fakePod({ search: [raw], lookup: [raw] });
+  const p = await plugin({ fetchImpl: f.fetchImpl });
+  let t0 = 1_000_000;
+  const realNow = Date.now;
+  Date.now = () => (t0 += 1000);
+  try {
+    for (let i = 0; i < 12; i++) await p.searchShows("term" + i, { cc: "US" });
+    for (let i = 1; i <= 45; i++) await p.lookupShow(String(i));
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(cacheOf(p, "it1:").length, 8);
+  assert.equal(cacheOf(p, "lk1:").length, 40);
+  const stored = cacheOf(p, "it1:").map((k) => p.kino.storage.get(k)).join("");
+  assert.ok(!stored.includes("collectionViewUrl"));
+  assert.ok(!p.kino.storage.get("lk1:45").includes("collectionViewUrl"));
+  assert.equal(p.kino.storage.get("lk1:1"), null); // the oldest went
+  assert.ok(p.kino.storage.get("lk1:45"));
+});
+
+test("too_large evicts the oldest cache first and never user data", async () => {
+  const p = await plugin({});
+  p.safeSet("q1", "[1]");
+  p.safeSet("feed:new", JSON.stringify({ at: 5000, data: [] }));
+  p.safeSet("it1:old", JSON.stringify({ at: 1000, data: [] }));
+  p.safeSet("top1:junk", "not json");
+  const real = p.kino.storage.set;
+  const store = p.kino.storage;
+  let full = true;
+  const orig = store.set.bind(store);
+  const removed = [];
+  globalThis.kino = { ...p.kino, storage: { ...store, set: (k, v, o) => { if (k === "big" && full) { const e = new Error("full"); e.code = "too_large"; throw e; } return orig(k, v, o); }, remove: (k) => { removed.push(k); store.remove(k); if (removed.length === 2) full = false; } } };
+  void real;
+  assert.equal(p.safeSet("big", "x"), true);
+  assert.deepEqual(removed, ["top1:junk", "it1:old"]);
+  assert.equal(store.get("q1"), "[1]");
+  assert.ok(store.get("feed:new"));
+});

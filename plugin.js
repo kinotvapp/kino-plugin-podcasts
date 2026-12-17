@@ -15,14 +15,37 @@ const ITUNES = "https://itunes.apple.com/";
 
 // ---- 0. storage (safeSet) -------------------------------------------------------------------------------------
 
-// The caches give way first when storage is full; the queue, follows, history and the session never do. The cache keys are
-// listed as they are written (feed:<id>, top1:<cc>, it1:<hash> are prefixes).
-function cacheKeys() {
+// The caches give way first when storage is full; the queue, follows, history and the session never do. Each cache family
+// is capped, and the oldest entry (by its `at`) is the first to go.
+const CACHE_CAPS = { "it1:": 8, "lk1:": 40, "top1:": 3, "feed:": 20 };
+const CACHE_RE = /^(feed:|top1:|it1:|lk1:)/;
+
+// Cache keys of a family (or all), oldest first; an unreadable entry counts as the oldest.
+function cacheKeys(prefix) {
   try {
-    return kino.storage.keys().filter((k) => /^(feed:|top1:|it1:)/.test(k));
+    return kino.storage
+      .keys()
+      .filter((k) => (prefix ? k.startsWith(prefix) : CACHE_RE.test(k)))
+      .map((k) => [k, (readJson(k) || {}).at || 0])
+      .sort((x, y) => x[1] - y[1])
+      .map(([k]) => k);
   } catch {
     return [];
   }
+}
+
+// Writes a cache entry { at, data } and drops the oldest ones of its family beyond the cap.
+function putCache(key, data) {
+  const prefix = Object.keys(CACHE_CAPS).find((p) => key.startsWith(p));
+  const old = prefix ? cacheKeys(prefix).filter((k) => k !== key) : [];
+  for (const k of old.slice(0, Math.max(0, old.length - CACHE_CAPS[prefix] + 1))) {
+    try {
+      kino.storage.remove(k);
+    } catch {
+      /* it stays */
+    }
+  }
+  return safeSet(key, JSON.stringify({ at: Date.now(), data }));
 }
 
 // A write that never throws: a full or refused storage must not break a call that already has its answer.
@@ -60,14 +83,15 @@ function readJson(key) {
 // ---- 1. iTunes client (search, lookup, top; cached) -----------------------------------------------------------
 
 // The cache keeps { at, data } with no TTL of its own, so a stale copy stays readable when iTunes is down.
-async function cached(key, url) {
-  const hit = readJson(key);
+async function cached(key, url, reduce) {
+  const raw = readJson(key);
+  const hit = raw && Array.isArray(raw.data) ? raw : null; // an older raw entry is not a copy
   if (hit && Date.now() - hit.at < SIX_HOURS) return hit.data;
   try {
     const r = await kino.fetch(url, { headers: { "User-Agent": "KinoPodcast/" + VERSION }, timeoutMs: TIMEOUT_MS });
     if (r.ok) {
-      const data = await r.json();
-      safeSet(key, JSON.stringify({ at: Date.now(), data }));
+      const data = reduce(await r.json()); // only the reduced shows are kept, never iTunes' raw JSON
+      putCache(key, data);
       return data;
     }
   } catch {
@@ -107,20 +131,20 @@ async function searchShows(text, { cc } = {}) {
   if (!term) return [];
   const country = String(cc || "US").toUpperCase();
   const url = ITUNES + "search?media=podcast&entity=podcast&term=" + encodeURIComponent(term) + "&country=" + encodeURIComponent(country);
-  return showsOf((await cached("it1:" + hashOf(term.toLowerCase() + "|" + country), url)).results);
+  const key = "it1:" + hashOf(term.toLowerCase() + "|" + country) + term.length;
+  return cached(key, url, (j) => showsOf(j.results));
 }
 
 async function lookupShow(id) {
   const key = String(id || "").trim();
   if (!/^\d+$/.test(key)) return null;
-  return showsOf((await cached("it1:" + hashOf("id|" + key), ITUNES + "lookup?id=" + key)).results)[0] || null;
+  return (await cached("lk1:" + key, ITUNES + "lookup?id=" + key, (j) => showsOf(j.results).slice(0, 1)))[0] || null;
 }
 
 async function topShows(cc) {
   const country = String(cc || "US").toUpperCase();
   const url = "https://rss.marketingtools.apple.com/api/v2/" + country.toLowerCase() + "/podcasts/top/25/podcasts.json";
-  const shows = showsOf(((await cached("top1:" + country, url)).feed || {}).results);
-  return shows.map(({ feedUrl: _drop, ...rest }) => rest);
+  return cached("top1:" + country, url, (j) => showsOf((j.feed || {}).results).map(({ feedUrl: _drop, ...rest }) => rest));
 }
 
 // ---- 2. texts -------------------------------------------------------------------------------------------------
@@ -284,7 +308,7 @@ async function feedOf(show) {
       if (r.ok) {
         const data = parseFeed(await r.text(), show.id).episodes.sort((x, y) => y.date - x.date).slice(0, FEED_EPISODES);
         if (data.length) {
-          safeSet(key, JSON.stringify({ at: Date.now(), data }));
+          putCache(key, data);
           return data;
         }
       }
