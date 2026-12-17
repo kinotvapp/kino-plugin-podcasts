@@ -1,0 +1,38 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { root, validate } from "./harness.mjs";
+
+test("the manifest is Kino Podcast 1.0.0 at apiVersion 35, no categories, screen, queue and progress", async () => {
+  const r = await validate(root);
+  assert.deepEqual(r.problems, []);
+  const m = JSON.parse(readFileSync(join(root, "kino-plugin.json"), "utf8"));
+  assert.equal(m.id, "kino-podcast");
+  assert.equal(m.name, "Kino Podcast");
+  assert.equal(m.version, "1.0.0");
+  assert.equal(m.apiVersion, 35);
+  assert.equal(m.categories, undefined);
+  assert.deepEqual(m.hosts, ["itunes.apple.com", "rss.marketingtools.apple.com", "rss.applemarketingtools.com", "*.mzstatic.com"]);
+  assert.equal(m.fetchHosts, "any");
+  assert.equal(m.streamHosts, "any");
+  assert.deepEqual(m.capabilities, ["search", "home", "browse", "episodes", "resolve", "screen", "queue", "progress"]);
+  assert.deepEqual(m.screen.opensFrom, ["menu", "settings"]);
+  assert.equal(m.screen.menuOpens, "screen");
+  assert.equal(m.screen.label, "Kino Podcast");
+  assert.equal(m.screen.settingsButton.label, "Abrir Kino Podcast");
+  assert.equal(m.screen.settingsButton.labelEn, "Open Kino Podcast");
+  assert.deepEqual(m.theme, { background: "#101826", surface: "#1A2436", accent: "#FF8A65", onAccent: "#2B0E05", highlight: "#EEF2F8" });
+  const country = m.settings.find((s) => s.key === "country");
+  assert.equal(country.type, "select");
+  assert.equal(country.default, "auto");
+  const auto = m.settings.find((s) => s.key === "autoplay");
+  assert.equal(auto.type, "toggle");
+  assert.equal(auto.default, true);
+  assert.equal(auto.label, "Seguir con episodios nuevos");
+  assert.equal(auto.labelEn, "Keep playing new episodes");
+  assert.equal(auto.hint, "Al terminar la cola, seguir con episodios nuevos de lo que sigues");
+  const about = m.settings.find((s) => s.key === "about");
+  assert.equal(about.type, "section");
+  assert.ok(about.labelEn && about.hintEn);
+});
