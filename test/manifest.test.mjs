@@ -4,13 +4,13 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { root, validate } from "./harness.mjs";
 
-test("the manifest is Kino Podcast 1.0.3 at apiVersion 35, no categories, screen, queue and progress", async () => {
+test("the manifest is Kino Podcast 1.0.4 at apiVersion 35, no categories, screen, queue and progress", async () => {
   const r = await validate(root);
   assert.deepEqual(r.problems, []);
   const m = JSON.parse(readFileSync(join(root, "kino-plugin.json"), "utf8"));
   assert.equal(m.id, "kino-podcast");
   assert.equal(m.name, "Kino Podcast");
-  assert.equal(m.version, "1.0.3");
+  assert.equal(m.version, "1.0.4");
   assert.equal(m.apiVersion, 35);
   assert.equal(m.categories, undefined);
   assert.deepEqual(m.hosts, ["itunes.apple.com", "rss.marketingtools.apple.com", "rss.applemarketingtools.com", "*.mzstatic.com"]);
@@ -26,6 +26,7 @@ test("the manifest is Kino Podcast 1.0.3 at apiVersion 35, no categories, screen
   const country = m.settings.find((s) => s.key === "country");
   assert.equal(country.type, "select");
   assert.equal(country.default, "auto");
+  assert.equal(country.options.length, 20, "Automático + the first SETTING_COUNT countries of plugin.js");
   const auto = m.settings.find((s) => s.key === "autoplay");
   assert.equal(auto.type, "toggle");
   assert.equal(auto.default, true);

@@ -8,7 +8,7 @@
 // Declared hosts: itunes.apple.com, rss.marketingtools.apple.com, rss.applemarketingtools.com and *.mzstatic.com; feeds go
 // through fetchHosts "any". Skeleton: every export answers empty until its task fills it in.
 
-const VERSION = "1.0.3"; // the manifest's version, sent in the User-Agent
+const VERSION = "1.0.4"; // the manifest's version, sent in the User-Agent
 const TIMEOUT_MS = 8000;
 const SIX_HOURS = 6 * 3600 * 1000;
 const ITUNES = "https://itunes.apple.com/";
@@ -179,10 +179,22 @@ function t(key, vars) {
   return vars ? template.replace(/\{(\w+)\}/g, (_, k) => String(vars[k])) : template;
 }
 
-// The country for the directory: the setting, else the region of the app's language, else US.
+// The country for the directory: the setting, else the one picked in the screen's menu that the setting cannot hold, else the
+// region of the app's language, else US.
+const PICKED_CC = "cc1";
+function pickedCountry() {
+  try {
+    const v = String(kino.storage.get(PICKED_CC) || "");
+    return COUNTRY_CODES.includes(v) ? v : "";
+  } catch (_) {
+    return "";
+  }
+}
 function countryOf(config, lang) {
   const set = String(config && config.get ? config.get("country") || "auto" : "auto");
   if (set !== "auto") return set.toUpperCase();
+  const picked = pickedCountry();
+  if (picked) return picked;
   const m = /^[a-z]{2,3}[-_]([a-z]{2})\b/i.exec(String(lang || ""));
   return m ? m[1].toUpperCase() : "US";
 }
@@ -341,13 +353,61 @@ async function feedOf(show, timeoutMs = TIMEOUT_MS) {
 
 // ---- 5. catalog (search, home, browse, episodes, resolve) -----------------------------------------------------
 
+// Every Apple Podcasts storefront with a podcast Top (probed 2026-12-17). The first SETTING_COUNT are the `country` setting's
+// options, in order (a select holds 20 with Automático); the rest live only in the screen's menu and are kept in kino.storage.
 const COUNTRY_NAMES = {
   CO: ["Colombia", "Colombia"], MX: ["México", "Mexico"], AR: ["Argentina", "Argentina"], ES: ["España", "Spain"], CL: ["Chile", "Chile"],
   PE: ["Perú", "Peru"], VE: ["Venezuela", "Venezuela"], EC: ["Ecuador", "Ecuador"], US: ["Estados Unidos", "United States"], BR: ["Brasil", "Brazil"],
   UY: ["Uruguay", "Uruguay"], BO: ["Bolivia", "Bolivia"], PY: ["Paraguay", "Paraguay"], CR: ["Costa Rica", "Costa Rica"], DO: ["República Dominicana", "Dominican Republic"],
   GT: ["Guatemala", "Guatemala"], PA: ["Panamá", "Panama"], SV: ["El Salvador", "El Salvador"], HN: ["Honduras", "Honduras"],
+  AF: ["Afganistán","Afghanistan"], AL: ["Albania","Albania"], DE: ["Alemania","Germany"], AO: ["Angola","Angola"],
+  AI: ["Anguila","Anguilla"], AG: ["Antigua y Barbuda","Antigua & Barbuda"], SA: ["Arabia Saudí","Saudi Arabia"],
+  DZ: ["Argelia","Algeria"], AM: ["Armenia","Armenia"], AU: ["Australia","Australia"], AT: ["Austria","Austria"],
+  AZ: ["Azerbaiyán","Azerbaijan"], BS: ["Bahamas","Bahamas"], BB: ["Barbados","Barbados"], BH: ["Baréin","Bahrain"],
+  BE: ["Bélgica","Belgium"], BZ: ["Belice","Belize"], BJ: ["Benín","Benin"], BM: ["Bermudas","Bermuda"],
+  BY: ["Bielorrusia","Belarus"], BA: ["Bosnia y Herzegovina","Bosnia & Herzegovina"], BW: ["Botsuana","Botswana"],
+  BN: ["Brunéi","Brunei"], BG: ["Bulgaria","Bulgaria"], BF: ["Burkina Faso","Burkina Faso"], BT: ["Bután","Bhutan"],
+  CV: ["Cabo Verde","Cape Verde"], KH: ["Camboya","Cambodia"], CM: ["Camerún","Cameroon"], CA: ["Canadá","Canada"],
+  QA: ["Catar","Qatar"], TD: ["Chad","Chad"], CZ: ["Chequia","Czechia"], CN: ["China","China"], CY: ["Chipre","Cyprus"],
+  CG: ["Congo","Congo"], CD: ["Congo (RD)","Congo (DRC)"], KR: ["Corea del Sur","South Korea"],
+  CI: ["Côte d’Ivoire","Côte d’Ivoire"], HR: ["Croacia","Croatia"], DK: ["Dinamarca","Denmark"],
+  DM: ["Dominica","Dominica"], EG: ["Egipto","Egypt"], AE: ["Emiratos Árabes Unidos","United Arab Emirates"],
+  SK: ["Eslovaquia","Slovakia"], SI: ["Eslovenia","Slovenia"], EE: ["Estonia","Estonia"], SZ: ["Esuatini","Eswatini"],
+  PH: ["Filipinas","Philippines"], FI: ["Finlandia","Finland"], FJ: ["Fiyi","Fiji"], FR: ["Francia","France"],
+  GA: ["Gabón","Gabon"], GM: ["Gambia","Gambia"], GE: ["Georgia","Georgia"], GH: ["Ghana","Ghana"],
+  GD: ["Granada","Grenada"], GR: ["Grecia","Greece"], GW: ["Guinea-Bisáu","Guinea-Bissau"], GY: ["Guyana","Guyana"],
+  HK: ["Hong Kong","Hong Kong"], HU: ["Hungría","Hungary"], IN: ["India","India"], ID: ["Indonesia","Indonesia"],
+  IQ: ["Irak","Iraq"], IE: ["Irlanda","Ireland"], IS: ["Islandia","Iceland"], KY: ["Islas Caimán","Cayman Islands"],
+  SB: ["Islas Salomón","Solomon Islands"], TC: ["Islas Turcas y Caicos","Turks & Caicos Islands"],
+  VG: ["Islas Vírgenes Británicas","British Virgin Islands"], IL: ["Israel","Israel"], IT: ["Italia","Italy"],
+  JM: ["Jamaica","Jamaica"], JP: ["Japón","Japan"], JO: ["Jordania","Jordan"], KZ: ["Kazajistán","Kazakhstan"],
+  KE: ["Kenia","Kenya"], KG: ["Kirguistán","Kyrgyzstan"], XK: ["Kosovo","Kosovo"], KW: ["Kuwait","Kuwait"],
+  LA: ["Laos","Laos"], LV: ["Letonia","Latvia"], LB: ["Líbano","Lebanon"], LR: ["Liberia","Liberia"],
+  LY: ["Libia","Libya"], LT: ["Lituania","Lithuania"], LU: ["Luxemburgo","Luxembourg"], MO: ["Macao","Macao"],
+  MK: ["Macedonia del Norte","North Macedonia"], MG: ["Madagascar","Madagascar"], MY: ["Malasia","Malaysia"],
+  MW: ["Malaui","Malawi"], MV: ["Maldivas","Maldives"], ML: ["Mali","Mali"], MT: ["Malta","Malta"],
+  MA: ["Marruecos","Morocco"], MU: ["Mauricio","Mauritius"], MR: ["Mauritania","Mauritania"],
+  FM: ["Micronesia","Micronesia"], MD: ["Moldavia","Moldova"], MN: ["Mongolia","Mongolia"],
+  ME: ["Montenegro","Montenegro"], MS: ["Montserrat","Montserrat"], MZ: ["Mozambique","Mozambique"],
+  MM: ["Myanmar (Birmania)","Myanmar (Burma)"], NA: ["Namibia","Namibia"], NR: ["Nauru","Nauru"], NP: ["Nepal","Nepal"],
+  NI: ["Nicaragua","Nicaragua"], NE: ["Níger","Niger"], NG: ["Nigeria","Nigeria"], NO: ["Noruega","Norway"],
+  NZ: ["Nueva Zelanda","New Zealand"], OM: ["Omán","Oman"], NL: ["Países Bajos","Netherlands"],
+  PK: ["Pakistán","Pakistan"], PW: ["Palaos","Palau"], PG: ["Papúa Nueva Guinea","Papua New Guinea"],
+  PL: ["Polonia","Poland"], PT: ["Portugal","Portugal"], GB: ["Reino Unido","United Kingdom"], RW: ["Ruanda","Rwanda"],
+  RO: ["Rumanía","Romania"], RU: ["Rusia","Russia"], KN: ["San Cristóbal y Nieves","St. Kitts & Nevis"],
+  VC: ["San Vicente y las Granadinas","St. Vincent & Grenadines"], LC: ["Santa Lucía","St. Lucia"],
+  ST: ["Santo Tomé y Príncipe","São Tomé & Príncipe"], SN: ["Senegal","Senegal"], RS: ["Serbia","Serbia"],
+  SC: ["Seychelles","Seychelles"], SL: ["Sierra Leona","Sierra Leone"], SG: ["Singapur","Singapore"],
+  LK: ["Sri Lanka","Sri Lanka"], ZA: ["Sudáfrica","South Africa"], SE: ["Suecia","Sweden"], CH: ["Suiza","Switzerland"],
+  SR: ["Surinam","Suriname"], TH: ["Tailandia","Thailand"], TW: ["Taiwán","Taiwan"], TZ: ["Tanzania","Tanzania"],
+  TJ: ["Tayikistán","Tajikistan"], TO: ["Tonga","Tonga"], TT: ["Trinidad y Tobago","Trinidad & Tobago"],
+  TN: ["Túnez","Tunisia"], TM: ["Turkmenistán","Turkmenistan"], TR: ["Turquía","Türkiye"], UA: ["Ucrania","Ukraine"],
+  UG: ["Uganda","Uganda"], UZ: ["Uzbekistán","Uzbekistan"], VU: ["Vanuatu","Vanuatu"], VN: ["Vietnam","Vietnam"],
+  YE: ["Yemen","Yemen"], ZM: ["Zambia","Zambia"], ZW: ["Zimbabue","Zimbabwe"],
 };
-const COUNTRY_CODES = Object.keys(COUNTRY_NAMES); // the manifest's `country` options, in order
+const COUNTRY_CODES = Object.keys(COUNTRY_NAMES);
+const SETTING_COUNT = 19;
+const SETTING_CODES = COUNTRY_CODES.slice(0, SETTING_COUNT);
 const countryName = (cc) => (COUNTRY_NAMES[cc] || [cc, cc])[String(kino.lang || "").toLowerCase().startsWith("es") ? 0 : 1];
 
 function itemOf(show) {
@@ -950,6 +1010,13 @@ async function handleEvent(ev) {
         return { menu: { title: "País", titleEn: "Country", items: [...auto, ...list.map(one), ...next] } };
       }
       if (arg !== "auto" && !COUNTRY_CODES.includes(arg)) return null;
+      // Kino drops a config value the select does not list: a country past SETTING_CODES is kept in kino.storage, the setting on auto.
+      const inSetting = arg === "auto" || SETTING_CODES.includes(arg);
+      if (inSetting) {
+        try {
+          kino.storage.remove(PICKED_CC);
+        } catch (_) {}
+      } else safeSet(PICKED_CC, arg);
       const cc = arg === "auto" ? countryOf({ get: () => "auto" }, kino.lang) : arg;
       const next = { ...state, cc };
       const patch = { cc };
@@ -962,7 +1029,7 @@ async function handleEvent(ev) {
         }
       }
       if (state.results && state.results.q) Object.assign(patch, (await runSearch(state.results.q, next)).state);
-      return { state: patch, config: { country: arg } };
+      return { state: patch, config: { country: inSetting ? arg : "auto" } };
     }
     case "show": {
       const found = [...(Array.isArray(state.start) ? state.start : []), ...(state.results && Array.isArray(state.results.list) ? state.results.list : []), ...(Array.isArray(state.top) ? state.top : []), ...following()].find((x) => x && String(x.id) === arg);

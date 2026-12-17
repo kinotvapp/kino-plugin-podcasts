@@ -592,7 +592,7 @@ test("country chip: visible in Buscar and «Para empezar»; choosing saves confi
   }
   const seen = new Set();
   let arg = "";
-  for (let i = 0; i < 5 && arg !== null; i++) {
+  for (let i = 0; i < 40 && arg !== null; i++) {
     const m = await t.send("country", { arg, state: state(tab.answer.state) });
     assert.deepEqual(m.dropped, []);
     const items = m.answer.menu.items;
@@ -601,7 +601,7 @@ test("country chip: visible in Buscar and «Para empezar»; choosing saves confi
     const more = items.find((it) => /^more/.test(it.onTap.event.arg));
     arg = more ? more.onTap.event.arg : null;
   }
-  assert.equal([...seen].filter((x) => !/^more|^auto$/.test(x)).length, 19);
+  assert.equal([...seen].filter((x) => !/^more|^auto$/.test(x)).length, 175);
   assert.ok(seen.has("auto"));
   const s1 = { ...tab.answer.state, tab: "search" };
   const before = t.net.asked.length;
@@ -618,4 +618,25 @@ test("country chip: visible in Buscar and «Para empezar»; choosing saves confi
   assert.equal(auto.answer.state.cc, "CO");
   const bad = await t.send("country", { arg: "ZZ", state: state(s1) });
   assert.ok(!bad.answer.config && !bad.answer.state);
+});
+
+test("country past the setting's options: kept in storage with the setting on auto, used next time; Automático forgets it", async () => {
+  const t = await setup({ pod: { top: [1, 2, 3].map(topRaw), search: [raw(5)] } });
+  const opened = await t.send("open");
+  const s1 = { ...(await t.send("tab", { arg: "search", state: state(opened.answer.state) })).answer.state, tab: "search" };
+  const jp = await t.send("country", { arg: "JP", state: state(s1) });
+  assert.deepEqual(jp.dropped, []);
+  assert.deepEqual(jp.answer.config, { country: "auto" }, "the select does not list JP");
+  assert.equal(jp.answer.state.cc, "JP");
+  assert.equal(t.kino.storage.get("cc1"), "JP");
+  assert.ok(t.net.asked.some((u) => u.includes("/jp/podcasts/top/25")));
+  assert.ok(has((await t.draw({ state: state({ ...s1, ...jp.answer.state }) })).tree, /Japón/));
+  assert.ok(has((await t.draw({ state: state({ tab: "search" }) })).tree, /Japón/), "a fresh state reads the stored country");
+  const mx = await t.send("country", { arg: "MX", state: state(s1) });
+  assert.deepEqual(mx.answer.config, { country: "MX" });
+  assert.equal(t.kino.storage.get("cc1") ?? null, null, "a setting country clears the stored one");
+  await t.send("country", { arg: "JP", state: state(s1) });
+  const auto = await t.send("country", { arg: "auto", state: state(s1) });
+  assert.equal(auto.answer.state.cc, "CO");
+  assert.equal(t.kino.storage.get("cc1") ?? null, null);
 });

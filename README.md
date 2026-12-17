@@ -1,7 +1,7 @@
 # Kino Podcast, a Kino plugin
 
 Podcasts from all over the world for [Kino](https://github.com/kinotvapp/kino-light): search any show, follow the ones you
-like and build your own queue (version 1.0.3, SDK `apiVersion` 35). Shows are found in Apple's open podcast directory
+like and build your own queue (version 1.0.4, SDK `apiVersion` 35). Shows are found in Apple's open podcast directory
 (iTunes Search API and the country Top charts) and every episode is read from the show's **own RSS feed**. One manifest,
 one JavaScript file, no build step. Kino Podcast plays the publisher's audio **as is**: it never proxies, re-broadcasts,
 caches or records audio.
@@ -48,7 +48,7 @@ Two red permissions at install:
   On first run (empty queue, nothing followed) a **Para empezar** block adds the country Top (9 covers) and category chips that open Buscar.
 - **Siguiendo**: the shows you follow (tap one to open it; there you can stop following). The home (Mi cola) also lists «Nuevos de lo que sigues»: the latest episodes of what you follow.
 - **Buscar**: search by show name, with the country **Top** below.
-  A country chip (here and in **Para empezar**) opens a menu to switch country in place: it saves the `country` setting, reloads the Top and re-runs the active search.
+  A country chip (here and in **Para empezar**) opens a menu to switch country in place: it lists every Apple Podcasts storefront with a Top (175), saves the `country` setting when the country is one of its options (else keeps it in `kino.storage` with the setting on Automatic), reloads the Top and re-runs the active search.
 - **Podcast page**: cover, name, author and episodes, with the **Seguir** button (once followed it reads **Siguiendo**; tap
   it to unfollow), and buttons to play or add to Mi cola. Following needs the show's feed address: if the directory cannot
   give it, you get a message and nothing is saved.
@@ -93,7 +93,7 @@ ones are re-read on the next open (12 are checked per open, rotating).
 
 | Setting | What it does |
 | --- | --- |
-| País (`country`) | Automatic (the country of Kino's language) or one of CO, MX, AR, ES, CL, PE, VE, EC, US, BR, UY, BO, PY, CR, DO, GT, PA, SV, HN: it sets the Top and the search store. |
+| País (`country`) | Automatic (the country of Kino's language) or one of CO, MX, AR, ES, CL, PE, VE, EC, US, BR, UY, BO, PY, CR, DO, GT, PA, SV, HN (a select holds 20 options): it sets the Top and the search store. The other 156 countries are chosen from the screen's country chip. |
 | Seguir con episodios nuevos (`autoplay`) | On by default. Off: playback stops when Mi cola ends. |
 
 ## Storage
