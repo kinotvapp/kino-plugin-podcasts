@@ -670,10 +670,313 @@ export async function playerEvent(event, ctx) {
   return null;
 }
 
-export async function screenEvent(_ev) {
-  return {};
+// ---- 8. screen (P3, Mi cola) ----------------------------------------------------------------------------------
+// `screen()` only draws; whatever loads runs in `screenEvent`. Mi cola, the history and the pin flag live in storage, so every
+// press that changes them answers a state patch (`rev`), the only thing that makes Kino redraw.
+// State: { tab: "queue"|"new"|"search", route?, show?, home?, results?, top?, error?, edit?, rev?, pinRev? } (the new and
+// search tabs, the podcast route and their fields are drawn by the next task).
+const tw = (es, en, k = "text") => ({ [k]: es, [k + "En"]: en });
+const SIZES = [16, 24, 32, 40, 48, 64, 80, 96, 120, 160, 200, 240, 320, 400, 480, 560, 640];
+const snap = (n) => SIZES.find((x) => x >= n) || SIZES[SIZES.length - 1];
+const dp = (v) => Math.min(400, Math.max(0, Math.round(Number(v)) || 0));
+const SCREEN_TABS = ["queue", "new", "search"];
+const OPEN_MAX = 12; // followed shows checked per open
+const OPEN_PARALLEL = 4;
+const SUGGEST_MAX = 6;
+const ID_OK = /^[A-Za-z0-9._~-]+$/;
+
+function look(c) {
+  const insets = c.insets && typeof c.insets === "object" ? c.insets : {};
+  const caps = Array.isArray(c.caps) ? c.caps : [];
+  const tv = c.device === "tv";
+  return { tv, immersive: caps.includes("immersive") && !tv, top: dp(insets.top) };
 }
 
-export async function screen(_ctx) {
-  return { type: "Text", key: "title", text: "Kino Podcast" };
+const initials = (name) => (String(name).match(/[\p{L}\p{N}]+/gu) || []).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+
+// A picture draws only over https (an http one would drop the node); anything else leaves the initials.
+function avatar(key, name, art, radius = 20) {
+  const n = { type: "CircleAvatar", key, radius, labelText: String(name).slice(0, 80) };
+  if (typeof art === "string" && /^https:\/\//i.test(art)) n.image = art;
+  const ini = initials(name);
+  if (ini) n.text = ini;
+  else n.icon = "music";
+  return n;
+}
+
+const BUSY = [{ show: "busy" }, { hide: "body" }];
+const LOADED = [{ hide: "busy" }, { show: "body" }];
+const press = (event, arg) => ({ ui: BUSY, event, ...(arg !== undefined ? { arg } : {}) });
+const busyNode = () => ({ type: "Column", key: "busy", hidden: true, gap: 12, children: [
+  { type: "Skeleton", key: "skBusy1", shape: "block", height: 120 },
+  { type: "Skeleton", key: "skBusy2", shape: "line", lines: 2 },
+  { type: "Skeleton", key: "skBusy3", shape: "line", lines: 2 },
+] });
+const skeletons = () => ({ type: "Column", key: "skeleton", gap: 12, children: [
+  { type: "Skeleton", key: "skHead", shape: "line", lines: 2 },
+  { type: "Skeleton", key: "skResume", shape: "block", height: 120 },
+  { type: "Skeleton", key: "skLine1", shape: "line", lines: 2 },
+  { type: "Skeleton", key: "skLine2", shape: "line", lines: 2 },
+  { type: "Skeleton", key: "skLine3", shape: "line", lines: 2 },
+] });
+
+// ---- events ----
+
+// Checks the followed shows: OPEN_MAX at most, rotating (rot1 holds where the next open starts), OPEN_PARALLEL at a time. feedOf
+// skips a fresh cache and never asks iTunes (a followed show keeps its feedUrl).
+async function refreshFollowed() {
+  const list = following();
+  if (!list.length) return;
+  let rot = Number(readJson("rot1")) || 0;
+  if (rot < 0 || rot >= list.length) rot = 0;
+  const pick = Array.from({ length: Math.min(OPEN_MAX, list.length) }, (_, i) => list[(rot + i) % list.length]);
+  safeSet("rot1", String((rot + pick.length) % list.length));
+  const todo = [...pick];
+  const worker = async () => {
+    for (let s = todo.shift(); s; s = todo.shift()) {
+      try {
+        await feedOf(s);
+      } catch (e) {
+        kino.log("feed failed: " + (e && e.message));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: OPEN_PARALLEL }, worker));
+}
+
+async function openHome(state) {
+  const tab = SCREEN_TABS.includes(state.tab) ? state.tab : "queue";
+  try {
+    await refreshFollowed();
+    return { state: { tab, home: { at: Date.now() }, error: false } };
+  } catch (e) {
+    kino.log("open failed: " + (e && e.message));
+    return { state: { tab, error: true } };
+  }
+}
+
+const BUSY_EVENTS = ["open", "retry", "tab"];
+
+// The events that do network work: whatever they answer (even nothing) hides the skeleton their press showed.
+export async function screenEvent(ev) {
+  const name = ev && ev.name;
+  if (!BUSY_EVENTS.includes(name)) return handleEvent(ev);
+  let r = null;
+  try {
+    r = await handleEvent(ev);
+  } catch (err) {
+    kino.log(name + " failed: " + (err && err.message));
+  }
+  return { ...(r || {}), ui: LOADED };
+}
+
+// go.play's id, [A-Za-z0-9._~-], and the progress id are the same: showId_key.
+const idOfEp = (e) => `${e.showId}_${e.key}`.replace(/[^A-Za-z0-9._~-]/g, "-").slice(0, 128);
+const playOf = (e) => ({ go: { play: { ref: refOfEp(e), kind: "podcast", id: idOfEp(e), title: e.title.slice(0, 200) } } });
+const bump = (state) => ({ state: { rev: (Number(state.rev) || 0) + 1 } });
+
+async function handleEvent(ev) {
+  const e = ev && typeof ev === "object" ? ev : {};
+  const state = e.state && typeof e.state === "object" ? e.state : {};
+  const arg = String(e.arg === undefined ? "" : e.arg);
+  switch (e.name) {
+    case "open":
+    case "retry":
+      return openHome(state);
+    case "tab":
+      return SCREEN_TABS.includes(arg) ? { state: { tab: arg } } : null;
+    case "playQ": {
+      const q = queueList();
+      const i = /^\d{1,3}$/.test(arg) ? Number(arg) : -1;
+      if (!q[i]) return null;
+      // The queue from this episode on is the session upNext hands over; a ref outside it never brings the list back.
+      startSession({ refs: [refOfEp(q[i])], pending: q.slice(i + 1), at: Date.now() });
+      return playOf(q[i]);
+    }
+    case "resume": {
+      const h = historyList()[0];
+      if (!h) return null;
+      startSession({ refs: [refOfEp(h.ep)], pending: [], at: Date.now() });
+      return playOf(h.ep);
+    }
+    case "edit":
+      return { state: { edit: !state.edit } };
+    case "up":
+    case "down":
+      queueMove(arg, e.name === "up" ? -1 : 1);
+      return bump(state);
+    case "rm":
+      queueRemove(arg);
+      return bump(state);
+    case "add": {
+      const found = newEpisodes().find((x) => x.key === arg);
+      if (!found) return bump(state);
+      return { ...bump(state), ...(queueAdd(found) ? {} : { toast: tw("La cola está llena (50)", "The queue is full (50)") }) };
+    }
+    case "pinYes":
+    case "pinNo":
+      setPinAsked();
+      return e.name === "pinYes" ? { state: { pinRev: 1 }, go: { addShortcut: true } } : { state: { pinRev: 1 } };
+    default:
+      return null;
+  }
+}
+
+// ---- drawing ----
+
+const minutes = (secs) => {
+  const m = Math.max(1, Math.round(secs / 60));
+  return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0") + " min";
+};
+const heading = (key, es, en) => ({ type: "Text", key, style: "h5", bold: true, ...tw(es, en) });
+const subOf = (e) => [e.show, e.secs > 0 ? minutes(e.secs) : ""].filter(Boolean).join(" · ");
+
+function greeting() {
+  const h = new Date().getHours();
+  return h < 12 ? tw("Buenos días", "Good morning") : h < 19 ? tw("Buenas tardes", "Good afternoon") : tw("Buenas noches", "Good evening");
+}
+
+// flat on purpose (a Column, no Card): Kino's node depth is limited
+const pinInvite = () => ({ type: "Column", key: "pin", background: "surfaceVariant", radius: "large", padding: 16, gap: 12, children: [
+  { type: "Row", key: "pin-r", crossAxisAlignment: "center", gap: 12, children: [
+    { type: "CircleAvatar", key: "pin-av", icon: "music", radius: 20, labelText: "Kino Podcast" },
+    { type: "Text", key: "pin-h", style: "p", bold: true, flex: 1, ...tw("Agrega Kino Podcast a tu pantalla de inicio", "Add Kino Podcast to your home screen") },
+  ] },
+  { type: "Text", key: "pin-s", style: "caption", color: "muted", ...tw("Ábrelo de un toque, sin buscarlo en Kino.", "Open it with one tap, without looking for it in Kino.") },
+  { type: "Row", key: "pin-b", fill: true, justify: "end", gap: 8, children: [
+    { type: "TextButton", key: "pin-no", ...tw("Ahora no", "Not now", "labelText"), onPressed: { event: "pinNo" } },
+    { type: "ElevatedButton", key: "pin-yes", icon: "add", ...tw("Agregar", "Add", "labelText"), onPressed: { event: "pinYes" } },
+  ] },
+] });
+
+const retryCard = () => ({ type: "Column", key: "failed", gap: 12, crossAxisAlignment: "center", padding: 16, children: [
+  { type: "errorState", key: "failedState", icon: "warning", ...tw("No pudimos cargar tu cola", "We couldn't load your queue", "title"), ...tw("Revisa tu conexión e inténtalo otra vez.", "Check your connection and try again.") },
+  { type: "ElevatedButton", key: "failedRetry", icon: "refresh", ...tw("Reintentar", "Try again", "labelText"), onPressed: press("retry") },
+] });
+
+// Sigue escuchando: the last episode played, with its bar and the minutes left when Kino knows the position.
+async function resumeCard() {
+  const h = historyList()[0];
+  if (!h) {
+    return { type: "Column", key: "resume", gap: 8, padding: 16, radius: "large", background: "primaryContainer", children: [
+      { type: "Text", key: "resume-h", style: "h5", bold: true, ...tw("Empieza tu cola", "Start your queue") },
+      { type: "Text", key: "resume-s", style: "caption", ...tw("Busca un podcast y agrega episodios con +.", "Find a podcast and add episodes with +.") },
+      { type: "TextButton", key: "resume-go", icon: "search", ...tw("Buscar", "Search", "labelText"), onPressed: { event: "tab", arg: "search" } },
+    ] };
+  }
+  const e = h.ep;
+  let fraction = h.durMs > 0 && h.posMs >= 0 ? h.posMs / h.durMs : 0;
+  try {
+    const p = kino.progress && typeof kino.progress.get === "function" ? await kino.progress.get(idOfEp(e)) : null;
+    if (p && typeof p.fraction === "number" && !p.done) fraction = p.fraction;
+  } catch {
+    /* no position: the card goes without a bar */
+  }
+  fraction = Math.min(1, Math.max(0, Number(fraction) || 0));
+  const secs = e.secs > 0 ? e.secs : h.durMs > 0 ? h.durMs / 1000 : 0;
+  const left = fraction > 0 && fraction < 1 && secs > 0 ? Math.max(1, Math.round((secs * (1 - fraction)) / 60)) : 0;
+  return { type: "Column", key: "resume", gap: 8, padding: 16, radius: "large", background: "primaryContainer", children: [
+    { type: "Text", key: "resume-tag", style: "label", bold: true, ...(left ? tw("SIGUE ESCUCHANDO · TE QUEDAN " + left + " MIN", "KEEP LISTENING · " + left + " MIN LEFT") : tw("SIGUE ESCUCHANDO", "KEEP LISTENING")) },
+    { type: "Row", key: "resume-r", gap: 12, crossAxisAlignment: "center", children: [
+      avatar("resume-av", e.show || e.title, e.art, 28),
+      { type: "Column", key: "resume-t", flex: 1, gap: 4, children: [
+        { type: "Text", key: "resume-name", style: "h5", bold: true, maxLines: 2, text: e.title },
+        ...(e.show ? [{ type: "Text", key: "resume-show", style: "caption", maxLines: 1, text: e.show }] : []),
+      ] },
+      { type: "IconButton", key: "resume-play", icon: "play", ...tw("Seguir escuchando", "Keep listening", "labelText"), onPressed: { event: "resume" } },
+    ] },
+    ...(fraction > 0 && fraction < 1 ? [{ type: "LinearProgressIndicator", key: "resume-bar", value: fraction }] : []),
+  ] };
+}
+
+function queueSection(state) {
+  const q = queueList();
+  const edit = !!state.edit && q.length > 0;
+  const total = queueTotalSecs();
+  const head = { type: "Row", key: "qHead", crossAxisAlignment: "center", gap: 8, children: [
+    { ...heading("qTitle", "A continuación", "Up next"), flex: 1 },
+    ...(total > 0 ? [{ type: "Text", key: "qTotal", style: "caption", color: "muted", text: minutes(total) }] : []),
+    ...(q.length ? [{ type: "TextButton", key: "qEdit", ...(edit ? tw("Listo", "Done", "labelText") : tw("Editar", "Edit", "labelText")), onPressed: { event: "edit" } }] : []),
+  ] };
+  if (!q.length) return [head, { type: "emptyState", key: "qEmpty", icon: "list", ...tw("Tu cola está vacía", "Your queue is empty", "title"), ...tw("Agrega episodios con + y escúchalos en orden.", "Add episodes with + and listen in order.") }];
+  // 2 nodes a row (6 while editing): 50 rows stay far under Kino's 600-node limit.
+  return [head, ...q.map((e, i) => {
+    const tile = { type: "ListTile", key: "q-" + i, title: `${i + 1}. ${e.title}`, subtitle: subOf(e) || undefined, leading: avatar("q-av-" + i, e.show || e.title, e.art), onTap: { event: "playQ", arg: String(i) } };
+    if (!edit) return tile;
+    return { type: "Row", key: "q-row-" + i, crossAxisAlignment: "center", children: [
+      { ...tile, flex: 1 },
+      { type: "IconButton", key: "up-" + i, icon: "expand_less", ...tw("Subir", "Move up", "labelText"), onPressed: { event: "up", arg: e.key } },
+      { type: "IconButton", key: "down-" + i, icon: "expand_more", ...tw("Bajar", "Move down", "labelText"), onPressed: { event: "down", arg: e.key } },
+      { type: "IconButton", key: "rm-" + i, icon: "delete", ...tw("Quitar", "Remove", "labelText"), onPressed: { event: "rm", arg: e.key } },
+    ] };
+  })];
+}
+
+function suggestSection() {
+  const list = newEpisodes().slice(0, SUGGEST_MAX);
+  if (!list.length) return [];
+  return [heading("sTitle", "Para agregar", "To add"), ...list.map((e, i) => ({ type: "Row", key: "s-row-" + i, crossAxisAlignment: "center", children: [
+    { type: "ListTile", key: "s-" + i, flex: 1, title: e.title, subtitle: subOf(e) || undefined, leading: avatar("s-av-" + i, e.show || e.title, e.art) },
+    { type: "IconButton", key: "add-" + i, icon: "add", ...tw("Agregar a la cola", "Add to queue", "labelText"), onPressed: { event: "add", arg: e.key } },
+  ] }))];
+}
+
+async function queueBody(state, L) {
+  if (state.error) return [retryCard()];
+  if (!state.home) return [skeletons()];
+  return [
+    ...(!L.tv && !pinAsked() ? [pinInvite()] : []),
+    { type: "Column", key: "head", gap: 4, children: [
+      { type: "Text", key: "greeting", style: "caption", color: "muted", ...greeting() },
+      { type: "Text", key: "title", style: "h3", bold: true, ...tw("Tu cola de escucha", "Your listening queue") },
+    ] },
+    await resumeCard(),
+    ...queueSection(state),
+    ...suggestSection(),
+  ];
+}
+
+const NAV = [
+  { key: "queue", icon: "list", ...tw("Mi cola", "My queue", "label") },
+  { key: "new", icon: "schedule", ...tw("Nuevos", "New", "label") },
+  { key: "search", icon: "search", ...tw("Buscar", "Search", "label") },
+];
+
+export async function screen(c) {
+  const ctx = c && typeof c === "object" ? c : {};
+  const state = ctx.state && typeof ctx.state === "object" ? ctx.state : {};
+  const L = look(ctx);
+  const tab = SCREEN_TABS.includes(state.tab) ? state.tab : "queue";
+  const nav = NAV.find((n) => n.key === tab);
+  const body = tab === "queue" ? await queueBody(state, L) : [heading("soon", nav.label, nav.labelEn)];
+  const pad = L.tv ? 48 : 16;
+  // Hidden until a press that loads shows it at once (BUSY); every answer of those events hides it again (LOADED).
+  const bodyBox = [busyNode(), { type: "Column", key: "body", gap: 12, crossAxisAlignment: "stretch", children: body }];
+  const page = { type: "SingleChildScrollView", key: "page", ...(L.tv ? { flex: 1 } : {}), children: [
+    { type: "Column", key: "pageBody", gap: 12, crossAxisAlignment: "stretch", padding: { top: L.immersive ? 0 : 8, bottom: 16, start: pad, end: pad }, children: [
+      ...(L.immersive ? [{ type: "Spacer", key: "topGap", h: snap(L.top + 8) }] : []),
+      ...bodyBox,
+    ] },
+  ] };
+  // The TV: the sections are tabs on top (the D-pad walks them); no bottom bar.
+  if (L.tv) return {
+    type: "Scaffold",
+    body: { type: "Column", key: "tvPage", crossAxisAlignment: "stretch", children: [
+      { type: "Row", key: "tvNav", gap: 8, crossAxisAlignment: "center", padding: { top: 8, bottom: 0, start: 48, end: 48 }, children: [
+        { type: "Text", key: "tvName", style: "h4", maxLines: 1, text: "Kino Podcast" },
+        { type: "TabBar", key: "tvTabs", flex: 1, divider: false, value: tab, onChanged: press("tab"), tabs: NAV.map((n) => ({ value: n.key, label: n.label, labelEn: n.labelEn })) },
+      ] },
+      page,
+    ] },
+  };
+  return {
+    type: "Scaffold",
+    ...(L.immersive ? { immersive: true } : { appBar: {
+      type: "AppBar", mergeWithKinoBar: true, dense: true, divider: false,
+      leading: { type: "IconButton", key: "close", icon: "close", ...tw("Cerrar", "Close", "labelText"), onPressed: { go: { close: true } } },
+      ...tw("Kino Podcast", "Kino Podcast", "title"),
+    } }),
+    body: page,
+    bottomNavigationBar: { type: "NavigationBar", key: "nav", items: NAV, value: tab, onChanged: press("tab") },
+  };
 }
