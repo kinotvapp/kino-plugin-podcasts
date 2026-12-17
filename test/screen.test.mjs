@@ -14,8 +14,9 @@ const manifest = JSON.parse(readFileSync(join(root, "kino-plugin.json"), "utf8")
 const ep = (n, showId = "7", extra = {}) => ({ key: "k" + n, showId, title: "Ep " + n, date: 1000 + n, secs: 600, audio: `https://cdn.example/${n}.mp3`, mime: "audio/mpeg", art: "https://img.example/a.jpg", ...extra });
 const rssOf = (n) => `<?xml version="1.0"?><rss version="2.0"><channel><title>S</title><item><title>Nuevo ${n}</title><guid>g${n}</guid><pubDate>Mon, 01 Jan 2029 10:00:00 GMT</pubDate><enclosure url="https://cdn.example/${n}.mp3" type="audio/mpeg" length="1"/></item></channel></rss>`;
 
-async function setup({ config = {}, lang = "es-CO", pod = {} } = {}) {
+async function setup({ config = {}, lang = "es-CO", pod = {}, fetchImpl } = {}) {
   const net = fakePod(pod);
+  if (fetchImpl) net.fetchImpl = fetchImpl;
   const { kino, resetBudget } = createKino(manifest, { config, lang, fetchImpl: net.fetchImpl });
   globalThis.kino = kino;
   const { plugin } = await loadPlugin(join(root, "plugin.js"), kino);
@@ -124,7 +125,7 @@ test("resume plays the last one; playQ saves the session and answers go.play kin
   assert.equal(r.answer.go.play.kind, "podcast");
   assert.match(r.answer.go.play.id, /^[A-Za-z0-9._~-]+$/);
   put(t, "q1", [ep(1), ep(2), ep(3)]);
-  const p = await t.send("playQ", { arg: "1" });
+  const p = await t.send("playQ", { arg: "k2" });
   assert.deepEqual(p.dropped, []);
   assert.equal(p.answer.go.play.ref, "ep:7:k2");
   assert.equal(p.answer.go.play.kind, "podcast");
@@ -132,7 +133,9 @@ test("resume plays the last one; playQ saves the session and answers go.play kin
   const s = JSON.parse(t.kino.storage.get("sess1"));
   assert.deepEqual(s.refs, ["ep:7:k2"]);
   assert.deepEqual(s.pending.map((e) => e.key), ["k3"]);
-  assert.equal((await t.send("playQ", { arg: "9" })).answer, null);
+  const gone = await t.send("playQ", { arg: "nope" });
+  assert.equal(gone.answer.go, null);
+  assert.ok(gone.answer.state.rev, "unknown key: redraw, no play");
 });
 
 test("editing the queue: Editar shows up, down and remove; every answer carries a state patch", async () => {
@@ -248,4 +251,50 @@ test("tab switches keep the bottom bar; the other tabs draw something until Task
     assert.ok(has(d.tree, /"type":"navigationBar"/));
   }
   assert.equal((await t.send("tab", { arg: "zzz" })).answer.state, null);
+});
+
+test("open against hung hosts ends well under Kino's 20 s and still draws the queue; the untried feeds come next", async () => {
+  // never answers; only the call's own timeout (the kit aborts through `signal`) ends it
+  const hung = (url, init = {}) => new Promise((_, rej) => init.signal && init.signal.addEventListener("abort", () => rej(new TypeError("aborted"))));
+  const t = await setup({ fetchImpl: hung });
+  const fol = Array.from({ length: 12 }, (_, i) => ({ id: String(2000 + i), title: "S" + i, feedUrl: `https://h${i}.example/feed.xml` }));
+  t.kino.storage.set("fol1", JSON.stringify(fol));
+  put(t, "q1", [ep(1)]);
+  const t0 = Date.now();
+  const r = await t.send("open");
+  assert.ok(Date.now() - t0 < 15000, "took " + (Date.now() - t0));
+  assert.deepEqual(r.dropped, []);
+  const rot = Number(t.kino.storage.get("rot1"));
+  assert.ok(rot > 0 && rot < 12, "rot1 only past what was tried: " + rot);
+  assert.ok(has((await t.draw({ state: state(r.answer.state) })).tree, /Ep 1/));
+});
+
+test("a row plays its own episode even when the queue changed under the drawing", async () => {
+  const t = await setup();
+  put(t, "q1", [ep(1), ep(2), ep(3)]);
+  const opened = (await t.send("open")).answer.state;
+  const drawn = await t.draw({ state: state(opened) });
+  const rowB = find(drawn.tree, (n) => n.key === "q-1")[0];
+  const arg = rowB.onTap.event.arg;
+  put(t, "q1", [ep(2), ep(3)]); // A finished and left
+  const r = await t.send("playQ", { arg });
+  assert.equal(r.answer.go.play.ref, "ep:7:k2");
+});
+
+test("upNext goes on with the rest of Mi cola after the session's pending runs out", async () => {
+  const t = await setup();
+  const q = Array.from({ length: 50 }, (_, i) => ep(i + 1));
+  put(t, "q1", q);
+  await t.send("playQ", { arg: "k1" });
+  const s = JSON.parse(t.kino.storage.get("sess1"));
+  assert.ok(s.pending.length < 49, "the session holds only a few");
+  let cur = "ep:7:k1";
+  const got = [];
+  for (let n = 0; n < 10; n++) {
+    const r = await t.plugin.upNext({ current: { ref: cur } });
+    if (!r.tracks.length) break;
+    got.push(...r.tracks.map((x) => x.ref));
+    cur = got[got.length - 1];
+  }
+  assert.deepEqual(got, q.slice(1).map((e) => "ep:7:" + e.key));
 });

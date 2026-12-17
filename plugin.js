@@ -307,14 +307,14 @@ function keyOf(guidOrUrl) {
 
 // A show's newest episodes (30 at most). Fresh for 30 min; the stale copy answers when the feed does not; a feed that does
 // not answer and has no copy gives [].
-async function feedOf(show) {
+async function feedOf(show, timeoutMs = TIMEOUT_MS) {
   const key = "feed:" + String(show && show.id);
   const hit = readJson(key);
   if (hit && Date.now() - hit.at < THIRTY_MIN) return hit.data;
   const url = https(show && show.feedUrl);
   if (url.startsWith("https://")) {
     try {
-      const r = await kino.fetch(url, { headers: { "User-Agent": "KinoPodcast/" + VERSION }, maxBytes: 400000, timeoutMs: TIMEOUT_MS });
+      const r = await kino.fetch(url, { headers: { "User-Agent": "KinoPodcast/" + VERSION }, maxBytes: 400000, timeoutMs });
       if (r.ok) {
         const data = parseFeed(await r.text(), show.id).episodes.sort((x, y) => y.date - x.date).slice(0, FEED_EPISODES);
         if (data.length) {
@@ -624,6 +624,14 @@ export async function upNext({ current } = {}) {
       return { tracks: eps.map(entryOf) };
     };
     if (mine && s.pending.length) return deliver(s.pending.slice(0, UPNEXT_MAX), { ...s, pending: s.pending.slice(UPNEXT_MAX) });
+    // The session holds a few pending: the rest of Mi cola (live, 50 at most) goes on after them.
+    const q = queueList();
+    const at = q.findIndex((e) => refOfEp(e) === ref);
+    if (at >= 0) {
+      const seen = new Set(mine ? s.refs : [ref]);
+      const rest = q.slice(at + 1).filter((e) => !seen.has(refOfEp(e))).slice(0, UPNEXT_MAX);
+      if (rest.length) return deliver(rest, { refs: mine ? s.refs : [ref], pending: [] });
+    }
     if (kino.config.get("autoplay") === false) return { tracks: [] };
     const skip = new Set([ref, ...(mine ? s.refs : [])]);
     const fresh = newEpisodes().filter((e) => !skip.has(refOfEp(e))).slice(0, UPNEXT_MAX);
@@ -686,6 +694,8 @@ const dp = (v) => Math.min(400, Math.max(0, Math.round(Number(v)) || 0));
 const SCREEN_TABS = ["queue", "new", "search"];
 const OPEN_MAX = 12; // followed shows checked per open
 const OPEN_PARALLEL = 4;
+const OPEN_BUDGET_MS = 10000; // no new feed starts after this: Kino cuts a call at 20 s
+const OPEN_FEED_MS = 5000; // one feed's timeout, so the last one started still ends well before 20 s
 const SUGGEST_MAX = 6;
 const ID_OK = /^[A-Za-z0-9._~-]+$/;
 
@@ -734,18 +744,21 @@ async function refreshFollowed() {
   let rot = Number(readJson("rot1")) || 0;
   if (rot < 0 || rot >= list.length) rot = 0;
   const pick = Array.from({ length: Math.min(OPEN_MAX, list.length) }, (_, i) => list[(rot + i) % list.length]);
-  safeSet("rot1", String((rot + pick.length) % list.length));
   const todo = [...pick];
+  const t0 = Date.now();
   const worker = async () => {
-    for (let s = todo.shift(); s; s = todo.shift()) {
+    while (Date.now() - t0 < OPEN_BUDGET_MS && todo.length) {
+      const s = todo.shift();
       try {
-        await feedOf(s);
+        await feedOf(s, OPEN_FEED_MS);
       } catch (e) {
         kino.log("feed failed: " + (e && e.message));
       }
     }
   };
   await Promise.all(Array.from({ length: OPEN_PARALLEL }, worker));
+  // What was not tried (the time ran out) keeps its cache and is the first of the next open.
+  safeSet("rot1", String((rot + pick.length - todo.length) % list.length));
 }
 
 async function openHome(state) {
@@ -791,8 +804,8 @@ async function handleEvent(ev) {
       return SCREEN_TABS.includes(arg) ? { state: { tab: arg } } : null;
     case "playQ": {
       const q = queueList();
-      const i = /^\d{1,3}$/.test(arg) ? Number(arg) : -1;
-      if (!q[i]) return null;
+      const i = q.findIndex((x) => x.key === arg); // by key: the drawn rows may be older than the queue
+      if (i < 0) return bump(state);
       // The queue from this episode on is the session upNext hands over; a ref outside it never brings the list back.
       startSession({ refs: [refOfEp(q[i])], pending: q.slice(i + 1), at: Date.now() });
       return playOf(q[i]);
@@ -905,7 +918,7 @@ function queueSection(state) {
   if (!q.length) return [head, { type: "emptyState", key: "qEmpty", icon: "list", ...tw("Tu cola está vacía", "Your queue is empty", "title"), ...tw("Agrega episodios con + y escúchalos en orden.", "Add episodes with + and listen in order.") }];
   // 2 nodes a row (6 while editing): 50 rows stay far under Kino's 600-node limit.
   return [head, ...q.map((e, i) => {
-    const tile = { type: "ListTile", key: "q-" + i, title: `${i + 1}. ${e.title}`, subtitle: subOf(e) || undefined, leading: avatar("q-av-" + i, e.show || e.title, e.art), onTap: { event: "playQ", arg: String(i) } };
+    const tile = { type: "ListTile", key: "q-" + i, title: `${i + 1}. ${e.title}`, subtitle: subOf(e) || undefined, leading: avatar("q-av-" + i, e.show || e.title, e.art), onTap: { event: "playQ", arg: e.key } };
     if (!edit) return tile;
     return { type: "Row", key: "q-row-" + i, crossAxisAlignment: "center", children: [
       { ...tile, flex: 1 },
