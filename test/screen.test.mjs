@@ -298,3 +298,212 @@ test("upNext goes on with the rest of Mi cola after the session's pending runs o
   }
   assert.deepEqual(got, q.slice(1).map((e) => "ep:7:" + e.key));
 });
+
+// ---- Task 7: Nuevos, Buscar, ficha del podcast y TV ----
+
+const DAY = 86400000;
+const TABLET = { size: { widthClass: "medium", heightClass: "medium", orientation: "landscape" } };
+const FOCUS = { device: "tv", caps: ["focusDetails"] };
+const DEVICES = [{}, TABLET, { device: "tv" }, FOCUS];
+const raw = (id, extra = {}) => ({ collectionId: Number(id), collectionName: "Show " + id, artistName: "Autor " + id, artworkUrl100: `https://is1.mzstatic.com/${id}/100x100bb.jpg`, ...extra });
+const topRaw = (id) => ({ id: String(id), name: "Top " + id, artistName: "Autor " + id, artworkUrl100: `https://is1.mzstatic.com/${id}/100x100bb.jpg` });
+const seedNew = (t, n = 4) => {
+  t.kino.storage.set("fol1", JSON.stringify([{ id: "9", title: "Nueve", feedUrl: "https://f.example/9.xml" }]));
+  put(t, "seen1", { 9: 0 });
+  const now = Date.now();
+  put(t, "feed:9", { at: now, data: Array.from({ length: n }, (_, i) => ep(300 + i, "9", { date: now - (i === 0 ? 1000 : i === 1 ? DAY + 1000 : (i + 3) * DAY), show: "Nueve" })) });
+};
+
+test("Nuevos: episodes grouped by day (Hoy, Ayer, dates) with play and +, in es and en on every device", async () => {
+  const t = await setup();
+  seedNew(t);
+  const opened = (await t.send("open")).answer.state;
+  for (const over of DEVICES) {
+    for (const lang of ["es", "en"]) {
+      const r = await t.draw({ ...over, lang, state: state({ ...opened, tab: "new" }) });
+      assert.deepEqual(r.dropped, [], `${JSON.stringify(over)} ${lang}`);
+      assert.ok(has(r.tree, lang === "es" ? /Hoy/ : /Today/) && has(r.tree, lang === "es" ? /Ayer/ : /Yesterday/));
+      assert.ok(has(r.tree, /Ep 300/));
+    }
+  }
+  const phone = await t.draw({ state: state({ ...opened, tab: "new" }) });
+  assert.equal(find(phone.tree, (n) => /^nplay-/.test(n.key || "")).length, 4);
+  assert.equal(find(phone.tree, (n) => /^nadd-/.test(n.key || "")).length, 4);
+  const tv = await t.draw({ ...FOCUS, state: state({ ...opened, tab: "new" }) });
+  assert.ok(find(tv.tree, (n) => n.type === "titleCard" || n.type === "title-card").length === 4);
+  assert.ok(has(tv.tree, /focusData/));
+  assert.ok(!has((await t.draw({ device: "tv", state: state({ ...opened, tab: "new" }) })).tree, /focusData/), "focusData only with focusDetails");
+  const p = await t.send("playN", { arg: "k301", state: state({ ...opened, tab: "new" }) });
+  assert.deepEqual(p.dropped, []);
+  assert.equal(p.answer.go.play.ref, "ep:9:k301");
+  const s = JSON.parse(t.kino.storage.get("sess1"));
+  assert.deepEqual(s.refs, ["ep:9:k301"]);
+  assert.deepEqual(s.pending.map((e) => e.key), ["k302", "k303"]);
+  const a = await t.send("add", { arg: "k300", state: state({ ...opened, tab: "new" }) });
+  assert.deepEqual(a.dropped, []);
+  assert.ok(a.answer.state.rev);
+  assert.deepEqual(JSON.parse(t.kino.storage.get("q1")).map((e) => e.key), ["k300"]);
+  put(t, "q1", Array.from({ length: 50 }, (_, i) => ep(i + 1)));
+  const full = await t.send("add", { arg: "k302", state: state({ ...opened, tab: "new" }) });
+  assert.deepEqual(full.dropped, []);
+  assert.ok(full.answer.toast);
+});
+
+test("Nuevos with nothing followed or nothing new draws an empty state", async () => {
+  const t = await setup();
+  for (const lang of ["es", "en"]) {
+    const r = await t.draw({ lang, state: state({ tab: "new", home: { at: 1 } }) });
+    assert.deepEqual(r.dropped, []);
+    assert.ok(find(r.tree, (n) => n.type === "emptyState" || n.type === "empty-state").length >= 1);
+  }
+});
+
+test("Buscar: the tab loads the Top of the country as a grid of covers; tapping one pushes the podcast route", async () => {
+  const t = await setup({ pod: { top: [1, 2, 3].map(topRaw), lookup: [raw(2, { feedUrl: "https://f.example/2.xml" })], feeds: { "https://f.example/2.xml": rssOf(2) } } });
+  const tab = await t.send("tab", { arg: "search" });
+  assert.deepEqual(tab.dropped, []);
+  assert.equal(tab.answer.state.tab, "search");
+  assert.equal(tab.answer.state.top.length, 3);
+  assert.ok(JSON.stringify(tab.answer.state).length < 64 * 1024);
+  assert.ok(t.net.asked.some((u) => u.includes("/co/podcasts/top/25")), "the country of es-CO");
+  for (const over of DEVICES) {
+    for (const lang of ["es", "en"]) {
+      const r = await t.draw({ ...over, lang, state: state(tab.answer.state) });
+      assert.deepEqual(r.dropped, [], `${JSON.stringify(over)} ${lang}`);
+      assert.ok(find(r.tree, (n) => n.type === "textInput").length === 1);
+      assert.ok(has(r.tree, /Top 2/));
+    }
+  }
+  assert.ok(find((await t.draw({ state: state(tab.answer.state) })).tree, (n) => n.type === "grid").length >= 1);
+  const asked = t.net.asked.length;
+  const open = await t.send("show", { arg: "2", state: state(tab.answer.state) });
+  assert.deepEqual(open.dropped, []);
+  assert.equal(open.answer.route.push, "podcast");
+  assert.deepEqual(open.answer.route.params, { id: "2" });
+  assert.equal(open.answer.state.show.id, "2");
+  assert.equal(open.answer.state.show.feedUrl, "https://f.example/2.xml", "the lookup ran once, on opening");
+  assert.equal(t.net.asked.slice(asked).filter((u) => u.includes("/lookup")).length, 1);
+  assert.ok(JSON.stringify(open.answer.state).length < 64 * 1024);
+  assert.ok(!has(open.answer, /"https:\/\/[^"]*"[^]*"https:\/\/f.example\/2.xml".*"https:\/\/f.example\/2.xml"/));
+});
+
+test("Buscar: the search uses the country, then the whole world when it finds nothing; the answer is small", async () => {
+  const t = await setup({ pod: { search: [raw(5), raw(6)] } });
+  const r = await t.send("search", { arg: "algo" });
+  assert.deepEqual(r.dropped, []);
+  assert.equal(r.answer.state.results.list.length, 2);
+  assert.ok(/country=CO/.test(t.net.asked.find((u) => u.includes("/search"))));
+  const none = await setup({ pod: { search: [] } });
+  const empty = await none.send("search", { value: "nada" });
+  assert.deepEqual(empty.dropped, []);
+  assert.equal(empty.answer.state.results.list.length, 0);
+  const searches = none.net.asked.filter((u) => u.includes("/search"));
+  assert.equal(searches.length, 2);
+  assert.ok(/country=CO/.test(searches[0]) && !/country=/.test(searches[1]), "the second one is worldwide");
+  const world = await setup({ fetchImpl: undefined, pod: { search: [] } });
+  // results of a worldwide search say so
+  const w = await world.send("search", { arg: "x" });
+  for (const lang of ["es", "en"]) assert.deepEqual((await world.draw({ lang, state: state(w.answer.state) })).dropped, []);
+  for (const over of DEVICES) {
+    const d = await t.draw({ ...over, state: state({ ...r.answer.state, tab: "search" }) });
+    assert.deepEqual(d.dropped, []);
+    assert.ok(has(d.tree, /Show 5/));
+  }
+  const blank = await t.send("search", { arg: "   " });
+  assert.equal(blank.answer.state, null);
+  const bad = await setup({ pod: { fail: { "itunes.apple.com": 403 } } });
+  const failed = await bad.send("search", { arg: "x" });
+  assert.deepEqual(failed.dropped, []);
+  assert.ok(failed.answer.state.results.failed);
+  assert.ok(has((await bad.draw({ state: state({ ...failed.answer.state, tab: "search" }) })).tree, /Reintentar/));
+});
+
+test("the podcast route: cover, author, Seguir or Siguiendo, episodes with play and +; follow and unfollow redraw", async () => {
+  const feeds = { "https://f.example/7.xml": `<?xml version="1.0"?><rss version="2.0"><channel><title>S</title>${[1, 2, 3].map((n) => `<item><title>Cap ${n}</title><guid>g${n}</guid><pubDate>Mon, 0${n} Jan 2029 10:00:00 GMT</pubDate><enclosure url="https://cdn.example/${n}.mp3" type="audio/mpeg" length="1"/></item>`).join("")}</channel></rss>` };
+  const t = await setup({ pod: { search: [raw(7, { feedUrl: "https://f.example/7.xml" })], feeds } });
+  const found = (await t.send("search", { arg: "siete" })).answer.state;
+  const open = await t.send("show", { arg: "7", state: state(found) });
+  assert.deepEqual(open.dropped, []);
+  assert.equal(open.answer.route.push, "podcast");
+  assert.equal(t.net.asked.filter((u) => u.includes("/lookup")).length, 0, "a search result already has its feed");
+  const st = state({ ...found, ...open.answer.state });
+  const route = { name: "podcast", params: { id: "7" } };
+  for (const over of DEVICES) {
+    for (const lang of ["es", "en"]) {
+      const r = await t.draw({ ...over, lang, route, state: st });
+      assert.deepEqual(r.dropped, [], `${JSON.stringify(over)} ${lang}`);
+      assert.ok(has(r.tree, /Show 7/) && has(r.tree, /Autor 7/) && has(r.tree, /Cap 3/));
+      assert.ok(has(r.tree, lang === "es" ? /Seguir/ : /Follow/));
+      assert.ok(has(r.tree, /"route":\{"pop":true\}|"name":"back"/), "a way back");
+    }
+  }
+  const phone = await t.draw({ route, state: st });
+  assert.equal(find(phone.tree, (n) => /^splay-/.test(n.key || "")).length, 3);
+  assert.equal(find(phone.tree, (n) => /^sadd-/.test(n.key || "")).length, 3);
+  const f = await t.send("follow", { state: st, route });
+  assert.deepEqual(f.dropped, []);
+  assert.ok(f.answer.state.rev);
+  assert.deepEqual(JSON.parse(t.kino.storage.get("fol1")).map((s) => s.id), ["7"]);
+  const st2 = state({ ...st, ...f.answer.state });
+  const on = await t.draw({ route, state: st2 });
+  assert.ok(has(on.tree, /Siguiendo/));
+  assert.ok(has((await t.draw({ lang: "en", route, state: st2 })).tree, /Following/));
+  const u = await t.send("unfollow", { arg: "7", state: st2, route });
+  assert.deepEqual(u.dropped, []);
+  assert.ok(u.answer.state.rev !== st2.rev);
+  assert.deepEqual(JSON.parse(t.kino.storage.get("fol1")), []);
+  const p = await t.send("playS", { arg: JSON.parse(JSON.stringify(phone.tree)) && find(phone.tree, (n) => /^splay-/.test(n.key || ""))[0].onTap.event.arg, state: st, route });
+  assert.deepEqual(p.dropped, []);
+  assert.match(p.answer.go.play.id, /^[A-Za-z0-9._~-]+$/);
+  assert.equal(p.answer.go.play.kind, "podcast");
+  const a = await t.send("addS", { arg: find(phone.tree, (n) => /^sadd-/.test(n.key || ""))[0].onTap.event.arg, state: st, route });
+  assert.ok(a.answer.state.rev);
+  assert.equal(JSON.parse(t.kino.storage.get("q1")).length, 1);
+  const back = await t.send("back", { state: st, route });
+  assert.deepEqual(back.dropped, []);
+  assert.equal(back.answer.route.pop, true);
+});
+
+test("following a Top show without feedUrl looks it up first; a show without episodes still draws", async () => {
+  const t = await setup({ pod: { top: [topRaw(4)], lookup: [raw(4, { feedUrl: "https://f.example/4.xml" })] } });
+  const tab = (await t.send("tab", { arg: "search" })).answer.state;
+  const top = { ...tab.top[0] };
+  assert.ok(!top.feedUrl);
+  const f = await t.send("follow", { state: state({ ...tab, show: top }) });
+  assert.deepEqual(f.dropped, []);
+  assert.equal(JSON.parse(t.kino.storage.get("fol1"))[0].feedUrl, "https://f.example/4.xml");
+  const route = { name: "podcast", params: { id: "4" } };
+  for (const over of DEVICES) assert.deepEqual((await t.draw({ ...over, route, state: state({ ...tab, show: top }) })).dropped, []);
+  assert.deepEqual((await t.draw({ route, state: state() })).dropped, [], "a route without its show");
+});
+
+test("worst case: 200-char titles, 100 followed, 60 new, a 30-episode show, 25 results and a Top stay under 600 nodes and 64 KB (Review Focus 5)", async () => {
+  const t = await setup();
+  const long = (n) => "T".repeat(190) + n;
+  const now = Date.now();
+  const fol = Array.from({ length: 100 }, (_, i) => ({ id: String(i + 1), title: long(i).slice(0, 80), author: "A".repeat(40), feedUrl: `https://f.example/${i}.xml` }));
+  put(t, "fol1", fol);
+  put(t, "seen1", Object.fromEntries(fol.map((s) => [s.id, 0])));
+  for (let i = 0; i < 4; i++) put(t, "feed:" + (i + 1), { at: now, data: Array.from({ length: 30 }, (_, j) => ep(1000 * i + j, String(i + 1), { title: long(j).slice(0, 150), show: long(i).slice(0, 80), date: now - (i * 30 + j) * 3600000 })) });
+  put(t, "q1", Array.from({ length: 50 }, (_, i) => ep(i + 1, "7", { title: long(i), show: "P".repeat(200) })));
+  const show = { id: "1", title: long(1), author: "A".repeat(200), art: "https://img.example/a.jpg", feedUrl: "https://f.example/0.xml" };
+  const list = Array.from({ length: 25 }, (_, i) => ({ id: String(500 + i), title: long(i), author: "A".repeat(200), art: "https://img.example/" + i + ".jpg" }));
+  const base = { tab: "new", home: { at: 1 }, show, results: { q: "x", list }, top: list };
+  assert.ok(JSON.stringify(base).length < 64 * 1024);
+  const route = { name: "podcast", params: { id: "1" } };
+  for (const over of DEVICES) {
+    for (const tab of ["queue", "new", "search"]) {
+      for (const results of [true, false]) {
+        const r = await t.draw({ ...over, state: state({ ...base, tab, ...(results ? {} : { results: undefined }) }) });
+        assert.deepEqual(r.dropped, [], `${tab} ${JSON.stringify(over)}`);
+        assert.ok(count(r.tree) < 600, `${tab} ${JSON.stringify(over)}: ${count(r.tree)} nodes`);
+        assert.ok(over.device === "tv" ? has(r.tree, /"type":"tabs"/) : has(r.tree, /"type":"navigationBar"/));
+      }
+    }
+    const r = await t.draw({ ...over, route, state: state(base) });
+    assert.deepEqual(r.dropped, []);
+    assert.ok(count(r.tree) < 600, `route ${count(r.tree)}`);
+  }
+  const answer = await t.send("search", { arg: "x" });
+  assert.ok(JSON.stringify(answer.answer).length < 64 * 1024);
+});

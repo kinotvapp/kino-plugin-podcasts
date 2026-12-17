@@ -685,8 +685,8 @@ export async function playerEvent(event, ctx) {
 // ---- 8. screen (P3, Mi cola) ----------------------------------------------------------------------------------
 // `screen()` only draws; whatever loads runs in `screenEvent`. Mi cola, the history and the pin flag live in storage, so every
 // press that changes them answers a state patch (`rev`), the only thing that makes Kino redraw.
-// State: { tab: "queue"|"new"|"search", route?, show?, home?, results?, top?, error?, edit?, rev?, pinRev? } (the new and
-// search tabs, the podcast route and their fields are drawn by the next task).
+// State: { tab: "queue"|"new"|"search", show?, home?, results?, top?, topFailed?, error?, edit?, rev?, pinRev? }. The podcast route
+// (pushed by `show`, popped by `back`) draws `state.show`, a reduced show; its episodes come from the feed cache `show` filled.
 const tw = (es, en, k = "text") => ({ [k]: es, [k + "En"]: en });
 const SIZES = [16, 24, 32, 40, 48, 64, 80, 96, 120, 160, 200, 240, 320, 400, 480, 560, 640];
 const snap = (n) => SIZES.find((x) => x >= n) || SIZES[SIZES.length - 1];
@@ -697,13 +697,16 @@ const OPEN_PARALLEL = 4;
 const OPEN_BUDGET_MS = 10000; // no new feed starts after this: Kino cuts a call at 20 s
 const OPEN_FEED_MS = 5000; // one feed's timeout, so the last one started still ends well before 20 s
 const SUGGEST_MAX = 6;
+const NEW_MAX = 60; // Nuevos rows drawn (5 nodes each): well under Kino's 600
+const SHOW_EPS_MAX = 30;
+const RESULTS_MAX = 25;
 const ID_OK = /^[A-Za-z0-9._~-]+$/;
 
 function look(c) {
   const insets = c.insets && typeof c.insets === "object" ? c.insets : {};
   const caps = Array.isArray(c.caps) ? c.caps : [];
   const tv = c.device === "tv";
-  return { tv, immersive: caps.includes("immersive") && !tv, top: dp(insets.top) };
+  return { tv, focus: tv && caps.includes("focusDetails"), immersive: caps.includes("immersive") && !tv, top: dp(insets.top) };
 }
 
 const initials = (name) => (String(name).match(/[\p{L}\p{N}]+/gu) || []).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
@@ -772,7 +775,54 @@ async function openHome(state) {
   }
 }
 
-const BUSY_EVENTS = ["open", "retry", "tab"];
+const BUSY_EVENTS = ["open", "retry", "tab", "search", "show", "follow"];
+
+// A show as the state carries it: small, https art only, no raw iTunes.
+function slimShow(s) {
+  const o = { id: String(s.id), title: String(s.title).slice(0, 80) };
+  if (isStr(s.author)) o.author = s.author.slice(0, 40);
+  if (isStr(s.art) && /^https:\/\//i.test(s.art) && s.art.length <= URL_MAX) o.art = s.art;
+  if (isStr(s.feedUrl) && s.feedUrl.length <= 200) o.feedUrl = s.feedUrl;
+  return o;
+}
+
+const countryNow = () => countryOf(kino.config, kino.lang);
+const typedText = (e) => String(e.value || e.arg || (e.state && e.state.inputs && e.state.inputs.q) || "").replace(/\s+/g, " ").trim().slice(0, 100);
+
+async function loadTop() {
+  try {
+    return { top: (await topShows(countryNow())).slice(0, RESULTS_MAX).map(slimShow), topFailed: false };
+  } catch (err) {
+    kino.log("top failed: " + (err && err.message));
+    return { topFailed: true };
+  }
+}
+
+async function runSearch(text) {
+  try {
+    let list = await searchShows(text, { cc: countryNow() });
+    const world = !list.length;
+    if (world) list = await searchShows(text, { cc: "" });
+    return { state: { results: { q: text, list: list.slice(0, RESULTS_MAX).map(slimShow), world: world && list.length > 0 } } };
+  } catch (err) {
+    kino.log("search failed: " + (err && err.message));
+    return { state: { results: { q: text, list: [], failed: true } } };
+  }
+}
+
+// The show to open, from what the screen holds; the lookup runs only here or on follow, only when the feed address is missing.
+async function withFeed(s) {
+  if (s.feedUrl) return slimShow(s);
+  try {
+    const found = await lookupShow(s.id);
+    if (found) return slimShow({ ...s, ...found });
+  } catch (err) {
+    kino.log("lookup failed: " + (err && err.message));
+  }
+  return slimShow(s);
+}
+
+const showEps = (s) => (s && ((readJson("feed:" + s.id) || {}).data || []).filter(isEp).slice(0, SHOW_EPS_MAX).map((e) => reduceEp(e, s.title))) || [];
 
 // The events that do network work: whatever they answer (even nothing) hides the skeleton their press showed.
 export async function screenEvent(ev) {
@@ -791,6 +841,15 @@ export async function screenEvent(ev) {
 const idOfEp = (e) => `${e.showId}_${e.key}`.replace(/[^A-Za-z0-9._~-]/g, "-").slice(0, 128);
 const playOf = (e) => ({ go: { play: { ref: refOfEp(e), kind: "podcast", id: idOfEp(e), title: e.title.slice(0, 200) } } });
 const bump = (state) => ({ state: { rev: (Number(state.rev) || 0) + 1 } });
+const FULL_TOAST = () => tw("La cola está llena (50)", "The queue is full (50)");
+
+// Plays the episode `key` of a drawn list; the rest of the list from there on is the session. An unknown key only redraws.
+function playFrom(list, key, state) {
+  const i = list.findIndex((x) => x.key === key);
+  if (i < 0) return bump(state);
+  startSession({ refs: [refOfEp(list[i])], pending: list.slice(i + 1), at: Date.now() });
+  return playOf(list[i]);
+}
 
 async function handleEvent(ev) {
   const e = ev && typeof ev === "object" ? ev : {};
@@ -801,7 +860,43 @@ async function handleEvent(ev) {
     case "retry":
       return openHome(state);
     case "tab":
-      return SCREEN_TABS.includes(arg) ? { state: { tab: arg } } : null;
+      if (!SCREEN_TABS.includes(arg)) return null;
+      return { state: { tab: arg, ...(arg === "search" && !state.top ? await loadTop() : {}) } };
+    case "search": {
+      const text = typedText(e);
+      return text ? runSearch(text) : null;
+    }
+    case "show": {
+      const found = [...(state.results && Array.isArray(state.results.list) ? state.results.list : []), ...(Array.isArray(state.top) ? state.top : []), ...following()].find((x) => x && String(x.id) === arg);
+      if (!found || !isShow(found)) return null;
+      const s = await withFeed(found);
+      try {
+        await feedOf(s);
+      } catch (err) {
+        kino.log("feed failed: " + (err && err.message));
+      }
+      return { state: { show: s }, route: { push: "podcast", params: { id: s.id } } };
+    }
+    case "back":
+      return { route: { pop: true } };
+    case "follow": {
+      if (!isShow(state.show)) return null;
+      const s = await withFeed(state.show);
+      follow(s);
+      return { state: { show: s, rev: (Number(state.rev) || 0) + 1 } };
+    }
+    case "unfollow":
+      unfollow(arg || (state.show && state.show.id));
+      return bump(state);
+    case "playN":
+      return playFrom(newEpisodes().slice(0, NEW_MAX), arg, state);
+    case "playS":
+      return playFrom(showEps(state.show), arg, state);
+    case "addS": {
+      const found = showEps(state.show).find((x) => x.key === arg);
+      if (!found) return bump(state);
+      return { ...bump(state), ...(queueAdd(found) ? {} : { toast: FULL_TOAST() }) };
+    }
     case "playQ": {
       const q = queueList();
       const i = q.findIndex((x) => x.key === arg); // by key: the drawn rows may be older than the queue
@@ -828,7 +923,7 @@ async function handleEvent(ev) {
     case "add": {
       const found = newEpisodes().find((x) => x.key === arg);
       if (!found) return bump(state);
-      return { ...bump(state), ...(queueAdd(found) ? {} : { toast: tw("La cola está llena (50)", "The queue is full (50)") }) };
+      return { ...bump(state), ...(queueAdd(found) ? {} : { toast: FULL_TOAST() }) };
     }
     case "pinYes":
     case "pinNo":
@@ -959,27 +1054,161 @@ const NAV = [
   { key: "search", icon: "search", ...tw("Buscar", "Search", "label") },
 ];
 
+const MONTHS = {
+  es: ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"],
+  en: ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+};
+// [es, en] of the day of a date: Hoy, Ayer, then "3 de marzo" / "Mar 3".
+function dayHead(ts) {
+  const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const d = new Date(ts);
+  const ago = Math.round((day(new Date()) - day(d)) / 86400000);
+  if (ago <= 0) return ["Hoy", "Today"];
+  if (ago === 1) return ["Ayer", "Yesterday"];
+  return [`${d.getDate()} de ${MONTHS.es[d.getMonth()]}`, `${MONTHS.en[d.getMonth()]} ${d.getDate()}`];
+}
+
+const httpsArt = (a) => (typeof a === "string" && /^https:\/\//i.test(a) ? a : undefined);
+
+// On a TV the episodes (or shows) are Kino title cards in rails of 6 (the D-pad walks them); focusData only where Kino draws it.
+function cardRails(prefix, cards, L, offset = 0) {
+  const rails = [];
+  for (let r = 0; r < cards.length; r += 6) {
+    rails.push({ type: "SingleChildScrollView", key: `${prefix}-rail-${offset + r}`, direction: "horizontal", gap: 16, children: cards.slice(r, r + 6).map((c, j) => {
+      const item = { ...c.item };
+      if (!httpsArt(item.poster)) delete item.poster;
+      return { type: "titleCard", key: `${prefix}-card-${offset + r + j}`, size: "medium", item, onTap: c.onTap, ...(c.onLongPress ? { onLongPress: c.onLongPress } : {}),
+        ...(L.focus ? { focusData: { ...tw(item.title, item.title, "title"), ...(item.artist ? tw(item.artist, item.artist, "subtitle") : {}) } } : {}) };
+    }) });
+  }
+  return rails;
+}
+
+// Episode rows with play and +: `p` is the key prefix, `ev` the events (play, add). Only the rows given are drawn.
+function epRows(p, list, L, ev, offset = 0, avatars = true) {
+  if (L.tv) {
+    return cardRails(p, list.map((e) => ({
+      item: { id: idOfEp(e), ref: refOfEp(e), kind: "podcast", title: e.title, ...(e.show ? { artist: e.show } : {}), poster: e.art },
+      onTap: { event: ev.play, arg: e.key },
+      onLongPress: { event: ev.add, arg: e.key },
+    })), L, offset);
+  }
+  return list.map((e, k) => {
+    const i = offset + k;
+    const queued = queueHas(e.key);
+    return { type: "Row", key: `${p}row-${i}`, crossAxisAlignment: "center", children: [
+      { type: "ListTile", key: `${p}-${i}`, flex: 1, title: e.title, subtitle: subOf(e) || undefined, ...(avatars ? { leading: avatar(`${p}av-${i}`, e.show || e.title, e.art) } : {}), onTap: { event: ev.play, arg: e.key } },
+      { type: "IconButton", key: `${p}play-${i}`, icon: "play", ...tw("Reproducir", "Play", "labelText"), onPressed: { event: ev.play, arg: e.key } },
+      { type: "IconButton", key: `${p}add-${i}`, icon: queued ? "check" : "add", ...(queued ? tw("En tu cola", "In your queue", "labelText") : tw("Agregar a la cola", "Add to queue", "labelText")), onPressed: { event: ev.add, arg: e.key } },
+    ] };
+  });
+}
+
+function newBody(L) {
+  const title = heading("newTitle", "Nuevos", "New");
+  if (!following().length) return [title, { type: "emptyState", key: "newNone", icon: "search", ...tw("Aún no sigues podcasts", "You don't follow any podcasts yet", "title"), ...tw("Busca uno y toca Seguir: sus episodios nuevos salen aquí.", "Find one and tap Follow: its new episodes show up here.") }];
+  const list = newEpisodes().slice(0, NEW_MAX);
+  if (!list.length) return [title, { type: "emptyState", key: "newEmpty", icon: "check", ...tw("Estás al día", "You're all caught up", "title"), ...tw("No hay episodios nuevos de lo que sigues.", "No new episodes of what you follow.") }];
+  const out = [title];
+  for (let i = 0; i < list.length;) {
+    const [es, en] = dayHead(list[i].date);
+    let j = i;
+    while (j < list.length && dayHead(list[j].date)[0] === es) j++;
+    out.push({ type: "Text", key: "nday-" + i, style: "label", bold: true, color: "muted", ...tw(es, en) }, ...epRows("n", list.slice(i, j), L, { play: "playN", add: "add" }, i));
+    i = j;
+  }
+  return out;
+}
+
+// A cover with its name, pressed to open the podcast.
+function coverCell(prefix, s, i) {
+  const art = httpsArt(s.art);
+  return { type: "Card", key: `${prefix}-${i}`, variant: "plain", onTap: press("show", s.id), children: [
+    art ? { type: "Image", key: `${prefix}-img-${i}`, url: art, aspect: "1:1", alt: s.title.slice(0, 80) } : avatar(`${prefix}-av-${i}`, s.title, undefined, 40),
+    { type: "Text", key: `${prefix}-t-${i}`, style: "caption", maxLines: 2, text: s.title },
+  ] };
+}
+
+function showList(prefix, list, L) {
+  if (L.tv) return cardRails(prefix, list.map((s) => ({ item: { id: s.id, ref: "pod:" + s.id, kind: "podcast", title: s.title, ...(s.author ? { artist: s.author } : {}), poster: s.art }, onTap: press("show", s.id) })), L);
+  return list.map((s, i) => ({ type: "ListTile", key: `${prefix}-${i}`, title: s.title, subtitle: s.author || undefined, leading: avatar(`${prefix}-av-${i}`, s.title, s.art), onTap: press("show", s.id) }));
+}
+
+function searchBody(state, L) {
+  const r = state.results;
+  const out = [
+    heading("searchTitle", "Buscar", "Search"),
+    { type: "TextField", key: "q", kind: "search", maxLength: 100, ...tw("Nombre del podcast", "Podcast name", "hintText"), onSubmitted: press("search") },
+  ];
+  if (r) {
+    if (r.failed) return [...out, { type: "Column", key: "sFailed", gap: 12, crossAxisAlignment: "center", padding: 16, children: [
+      { type: "errorState", key: "sFailedState", icon: "warning", ...tw("No pudimos buscar ahora", "We couldn't search right now", "title"), ...tw("Revisa tu conexión e inténtalo otra vez.", "Check your connection and try again.") },
+      { type: "ElevatedButton", key: "sFailedRetry", icon: "refresh", ...tw("Reintentar", "Try again", "labelText"), onPressed: press("search", r.q) },
+    ] }];
+    if (!r.list.length) return [...out, { type: "emptyState", key: "noResults", icon: "search", ...tw("Sin resultados", "No results", "title"), ...tw("Prueba con otro nombre.", "Try another name.") }];
+    return [...out,
+      ...(r.world ? [{ type: "Text", key: "worldNote", style: "caption", color: "muted", ...tw("No hay en tu país; estos son de todo el mundo.", "None in your country; these are from around the world.") }] : []),
+      ...showList("res", r.list, L)];
+  }
+  const cc = countryName(countryNow());
+  out.push(heading("topTitle", `Top en ${cc}`, `Top in ${cc}`));
+  if (!Array.isArray(state.top)) {
+    return [...out, { type: "Column", key: "topLoad", gap: 12, crossAxisAlignment: "center", padding: 16, children: [
+      { type: "Text", key: "topLoadText", style: "caption", color: "muted", ...(state.topFailed ? tw("No pudimos cargar el Top ahora.", "We couldn't load the Top right now.") : tw("Carga el Top de tu país.", "Load your country's Top.")) },
+      { type: "ElevatedButton", key: "topLoadBtn", icon: "refresh", ...(state.topFailed ? tw("Reintentar", "Try again", "labelText") : tw("Cargar", "Load", "labelText")), onPressed: press("tab", "search") },
+    ] }];
+  }
+  if (L.tv) return [...out, ...showList("top", state.top, L)];
+  return [...out, { type: "GridView", key: "topGrid", columns: { compact: 3, medium: 4, expanded: 6 }, gap: 12, children: state.top.map((s, i) => coverCell("top", s, i)) }];
+}
+
+function podcastBody(state, L) {
+  const s = state.show;
+  if (!isShow(s)) return [{ type: "emptyState", key: "podNone", icon: "search", ...tw("No encontramos este podcast", "We couldn't find this podcast", "title") }];
+  const on = following().some((x) => x.id === s.id);
+  const eps = showEps(s);
+  return [
+    { type: "Row", key: "podHead", crossAxisAlignment: "center", gap: 16, children: [
+      avatar("podArt", s.title, s.art, 48),
+      { type: "Column", key: "podInfo", flex: 1, gap: 4, children: [
+        { type: "Text", key: "podTitle", style: "h4", bold: true, maxLines: 3, text: s.title },
+        ...(s.author ? [{ type: "Text", key: "podAuthor", style: "caption", color: "muted", maxLines: 2, text: s.author }] : []),
+      ] },
+    ] },
+    on
+      ? { type: "Button", key: "podFollow", variant: "secondary", icon: "check", ...tw("Siguiendo", "Following", "labelText"), onPressed: { event: "unfollow", arg: s.id } }
+      : { type: "ElevatedButton", key: "podFollow", icon: "add", ...tw("Seguir", "Follow", "labelText"), onPressed: press("follow") },
+    heading("podEps", "Episodios", "Episodes"),
+    ...(eps.length ? epRows("s", eps, L, { play: "playS", add: "addS" }, 0, false) : [{ type: "Text", key: "podNoEps", style: "caption", color: "muted", ...tw(TEXTS.es.noEpisodes, TEXTS.en.noEpisodes) }]),
+  ];
+}
+
 export async function screen(c) {
   const ctx = c && typeof c === "object" ? c : {};
   const state = ctx.state && typeof ctx.state === "object" ? ctx.state : {};
   const L = look(ctx);
   const tab = SCREEN_TABS.includes(state.tab) ? state.tab : "queue";
-  const nav = NAV.find((n) => n.key === tab);
-  const body = tab === "queue" ? await queueBody(state, L) : [heading("soon", nav.label, nav.labelEn)];
+  const pod = !!ctx.route && ctx.route.name === "podcast";
+  const body = pod ? podcastBody(state, L) : tab === "queue" ? await queueBody(state, L) : tab === "new" ? newBody(L) : searchBody(state, L);
   const pad = L.tv ? 48 : 16;
+  const back = { type: "IconButton", key: "back", icon: "arrow_back", ...tw("Atrás", "Back", "labelText"), onPressed: { event: "back" } };
   // Hidden until a press that loads shows it at once (BUSY); every answer of those events hides it again (LOADED).
   const bodyBox = [busyNode(), { type: "Column", key: "body", gap: 12, crossAxisAlignment: "stretch", children: body }];
   const page = { type: "SingleChildScrollView", key: "page", ...(L.tv ? { flex: 1 } : {}), children: [
     { type: "Column", key: "pageBody", gap: 12, crossAxisAlignment: "stretch", padding: { top: L.immersive ? 0 : 8, bottom: 16, start: pad, end: pad }, children: [
       ...(L.immersive ? [{ type: "Spacer", key: "topGap", h: snap(L.top + 8) }] : []),
+      ...(pod && L.immersive ? [back] : []),
       ...bodyBox,
     ] },
   ] };
-  // The TV: the sections are tabs on top (the D-pad walks them); no bottom bar.
+  // The TV: the sections are tabs on top (the D-pad walks them); nothing in the close corner, no bottom bar.
   if (L.tv) return {
     type: "Scaffold",
     body: { type: "Column", key: "tvPage", crossAxisAlignment: "stretch", children: [
-      { type: "Row", key: "tvNav", gap: 8, crossAxisAlignment: "center", padding: { top: 8, bottom: 0, start: 48, end: 48 }, children: [
+      { type: "Row", key: "tvNav", gap: 8, crossAxisAlignment: "center", padding: { top: 8, bottom: 0, start: 48, end: 48 }, children: pod ? [
+        back,
+        { type: "Text", key: "tvName", style: "h4", maxLines: 1, text: "Kino Podcast" },
+      ] : [
         { type: "Text", key: "tvName", style: "h4", maxLines: 1, text: "Kino Podcast" },
         { type: "TabBar", key: "tvTabs", flex: 1, divider: false, value: tab, onChanged: press("tab"), tabs: NAV.map((n) => ({ value: n.key, label: n.label, labelEn: n.labelEn })) },
       ] },
@@ -990,10 +1219,10 @@ export async function screen(c) {
     type: "Scaffold",
     ...(L.immersive ? { immersive: true } : { appBar: {
       type: "AppBar", mergeWithKinoBar: true, dense: true, divider: false,
-      leading: { type: "IconButton", key: "close", icon: "close", ...tw("Cerrar", "Close", "labelText"), onPressed: { go: { close: true } } },
+      leading: pod ? back : { type: "IconButton", key: "close", icon: "close", ...tw("Cerrar", "Close", "labelText"), onPressed: { go: { close: true } } },
       ...tw("Kino Podcast", "Kino Podcast", "title"),
     } }),
     body: page,
-    bottomNavigationBar: { type: "NavigationBar", key: "nav", items: NAV, value: tab, onChanged: press("tab") },
+    ...(pod ? {} : { bottomNavigationBar: { type: "NavigationBar", key: "nav", items: NAV, value: tab, onChanged: press("tab") } }),
   };
 }
