@@ -98,11 +98,10 @@ Se reproduce siempre el audio del editor tal cual.
 
 ### Manifiesto
 
-- **Identidad:** `id: "kino-podcast"`, `name: "Kino Podcast"`, `version: "1.0.0"`, `apiVersion: 35`, `categories: ["podcasts"]` (un tipo
-  nuevo de categoría permitido; el builder lo verifica, y si el validador lo rechaza usa el que corresponda).
-- **Hosts:** `hosts: ["itunes.apple.com", "rss.applemarketingtools.com", "*.mzstatic.com"]`, más `fetchHosts: "any"` y
+- **Identidad:** `id: "kino-podcast"`, `name: "Kino Podcast"`, `version: "1.0.0"`, `apiVersion: 35`, sin `categories` en el manifiesto (ver «Respuestas de la revisión»).
+- **Hosts:** `hosts: ["itunes.apple.com", "rss.marketingtools.apple.com", "rss.applemarketingtools.com", "*.mzstatic.com"]`, más `fetchHosts: "any"` y
   `streamHosts: "any"`.
-- **Capacidades:** `search`, `home`, `browse`, `episodes`, `resolve`, `screen` y `queue`.
+- **Capacidades:** `search`, `home`, `browse`, `episodes`, `resolve`, `screen`, `queue` y `progress`.
 - **Pantalla:** `{ label: "Kino Podcast", icon, menuOpens: "screen", opensFrom: ["menu","settings"], settingsButton: { label: "Abrir Kino Podcast", labelEn: "Open Kino Podcast" } }`.
 - **Tema:** los colores de P3.
 - **Ajustes:**
@@ -188,6 +187,37 @@ Con un iTunes falso y feeds RSS falsos:
 - la memoria con datos dañados y con el almacenamiento lleno.
 
 Kit: `node sdk/validate.mjs .` y `node sdk/run.mjs` contra las fuentes reales, con una búsqueda, una ficha y un `resolve`.
+
+## Respuestas de la revisión (2026-12-17, ya verificadas)
+
+- **Posición de escucha:**
+  - `playerEvent` solo trae `positionMs` y `durationMs` con el reproductor visible (`PanelContextJson.kt`). En modo headless (pantalla
+    apagada, mini player, la pantalla del plugin) no hay posición, aunque sí llegan `trackChanged` y `queueChanged`.
+  - **Decisión:** se declara `progress` y se guarda con `kino.progress.set` en cada evento que traiga posición. Así sobrevive a un
+    reinicio y viaja entre los aparatos de la persona.
+  - La barra de «Sigue escuchando» sale **solo si hay una posición conocida**; si no, la tarjeta va sin barra ni «te quedan».
+  - El mecanismo **principal** para quitar lo escuchado de Mi cola es `trackChanged` (el paso al siguiente), que llega también en
+    headless. La posición cerca del final solo lo refuerza.
+- **Top del país:** `rss.applemarketingtools.com` redirige (301) a `rss.marketingtools.apple.com`.
+  - Se llama directo al host nuevo y se declaran los dos en `hosts`.
+  - El Top no trae `feedUrl`, así que la ficha pide `lookup?id=` **solo al abrirse o al seguir**, nunca los 25 de golpe.
+- **XML:** `kino.html.select` es Jsoup (HTML, no XML) y solo existe en la app, no en el kit. **Decisión:** un parser propio de
+  `<item>`/`<entry>` con pruebas.
+- **Feeds grandes:** `maxBytes` acepta hasta 2.000.000 y la respuesta trae `truncated`.
+  - Se leen 400 KB. Si el feed viene truncado y sin ningún ítem completo, se omite ese feed.
+  - Los feeds que ponen lo viejo primero son un límite conocido de la 1.0.
+- **Categoría:** `categories` **no** va en el manifiesto, porque un Kino viejo lo rechazaría con un tipo nuevo. El tipo «podcasts»
+  va en la entrada del catálogo al publicar.
+- **Cola de Kino:**
+  - Al tocar un episodio de Mi cola se guarda la sesión `list` con lo que sigue (hasta 50), y `upNext` la entrega (después, el
+    autoplay).
+  - Editar Mi cola mientras suena **no** toca la cola viva de Kino en la 1.0; se nota en la próxima sesión.
+- **iTunes:**
+  - `search` con `entity=podcast` y `lookup?id=` devuelven `collectionId`, `collectionName`, `artistName`, `feedUrl`,
+    `artworkUrl600` y `primaryGenreName`.
+  - Las búsquedas se cachean 6 h, sin reintentos automáticos.
+  - Las portadas de los episodios en hosts no declarados se muestran igual en la pantalla (cualquier https). En los ítems de
+    catálogo se usa la portada del podcast, de `*.mzstatic.com`.
 
 ## Decisiones mías (para revisar)
 
