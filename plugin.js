@@ -421,11 +421,11 @@ export async function resolve(ref) {
   try {
     ep = (await episodesOf(m[1])).list.find((e) => e.key === m[2]);
   } catch (e) {
-    ep = storedEp(String(ref)); // the feed does not answer: what Mi cola or the history kept still plays
+    ep = storedEp(String(ref), true); // the feed does not answer: what Mi cola or the history kept still plays
     if (!ep) throw e;
   }
   // An episode the feed's 30-newest window left behind still plays from what Mi cola, the session or the history kept.
-  ep = ep || storedEp(String(ref));
+  ep = ep || storedEp(String(ref), true);
   if (!ep) throw kino.error("not_found", "episode not found", { userMessage: t("noAudio") });
   const stream = { url: ep.audio };
   const mime = mimeOf(ep.mime);
@@ -440,7 +440,8 @@ export { parseFeed, feedOf, keyOf, searchShows, lookupShow, topShows, countryOf,
 const QUEUE_MAX = 50;
 const FOLLOW_MAX = 100;
 const HIST_MAX = 30;
-const PENDING_MAX = 200;
+const PENDING_MAX = 50;
+const URL_MAX = 150; // art and feed addresses longer than this are dropped, so the user keys stay small
 const isStr = (x) => typeof x === "string" && x.length > 0;
 const isEp = (x) => !!x && typeof x === "object" && isStr(x.key) && isStr(x.showId) && isStr(x.title);
 const isShow = (x) => !!x && typeof x === "object" && isStr(x.id) && isStr(x.title);
@@ -450,13 +451,13 @@ const same = (a, b) => a.showId === b.showId && a.key === b.key;
 // An episode as it is kept: small, with the show's title (for the queue's row and the entries) and the audio, so it still plays
 // after its feed has moved past it.
 function reduceEp(e, show) {
-  const o = { key: String(e.key), showId: String(e.showId), title: String(e.title).slice(0, 200), date: Number.isFinite(e.date) ? e.date : 0 };
-  const sh = String(e.show || show || "").slice(0, 200);
+  const o = { key: String(e.key), showId: String(e.showId), title: String(e.title).slice(0, 150), date: Number.isFinite(e.date) ? e.date : 0 };
+  const sh = String(e.show || show || "").slice(0, 80);
   if (sh) o.show = sh;
-  if (isStr(e.art)) o.art = e.art;
+  if (isStr(e.art) && e.art.length <= URL_MAX) o.art = e.art;
   if (e.secs > 0) o.secs = e.secs;
-  if (isStr(e.audio) && e.audio.length <= 1000) o.audio = e.audio;
-  if (isStr(e.mime)) o.mime = e.mime.slice(0, 100);
+  if (isStr(e.audio) && e.audio.length <= 400) o.audio = e.audio;
+  if (isStr(e.mime)) o.mime = e.mime.slice(0, 40);
   return o;
 }
 
@@ -505,10 +506,10 @@ const seenMap = () => {
 // A new follow counts as seen up to now, so only what comes out afterwards is new.
 function follow(show) {
   if (!isShow(show)) return;
-  const slim = { id: String(show.id), title: String(show.title).slice(0, 200) };
-  if (isStr(show.author)) slim.author = show.author.slice(0, 200);
-  if (isStr(show.art)) slim.art = show.art;
-  if (isStr(show.feedUrl)) slim.feedUrl = show.feedUrl;
+  const slim = { id: String(show.id), title: String(show.title).slice(0, 100) };
+  if (isStr(show.author)) slim.author = show.author.slice(0, 60);
+  if (isStr(show.art) && show.art.length <= URL_MAX) slim.art = show.art;
+  if (isStr(show.feedUrl) && show.feedUrl.length <= 200) slim.feedUrl = show.feedUrl;
   if (!(slim.id in seenMap())) markSeen(slim.id, Date.now());
   save("fol1", [slim, ...following().filter((s) => s.id !== slim.id)].slice(0, FOLLOW_MAX));
 }
@@ -565,7 +566,7 @@ function startSession(s) {
   if (!s) return;
   safeSet("sess1", JSON.stringify({
     kind: "list",
-    refs: (Array.isArray(s.refs) ? s.refs : []).slice(-PENDING_MAX),
+    refs: (Array.isArray(s.refs) ? s.refs : []).slice(-100),
     pending: (Array.isArray(s.pending) ? s.pending : []).filter(isEp).slice(0, PENDING_MAX).map((e) => reduceEp(e)),
     at: s.at,
   }));
@@ -580,10 +581,11 @@ const pinAsked = () => readJson("pin1") === 1;
 const setPinAsked = () => safeSet("pin1", "1");
 
 // The episode a ref names, as Mi cola, the history, the session's pending list or a cached feed kept it; undefined if none did.
-function storedEp(ref) {
+// With `playable`, only an episode with an https audio counts.
+function storedEp(ref, playable) {
   const m = /^ep:(\d{1,20}):([A-Za-z0-9_-]{1,64})$/.exec(String(ref || ""));
   if (!m) return undefined;
-  const at = (e) => isEp(e) && e.showId === m[1] && e.key === m[2];
+  const at = (e) => isEp(e) && e.showId === m[1] && e.key === m[2] && (!playable || /^https:\/\//.test(e.audio));
   return (
     queueList().find(at) ||
     (historyList().find((h) => at(h.ep)) || {}).ep ||
@@ -657,12 +659,12 @@ export async function playerEvent(event, ctx) {
     const ep = ctx && ctx.positionMs != null && ctx.durationMs != null && Number.isFinite(pos) && Number.isFinite(dur) && dur > 0 ? knownEp(ctx.ref || (event && event.track && event.track.ref)) : null;
     if (ep) {
       const fraction = Math.min(1, Math.max(0, pos / dur));
+      if (fraction >= DONE_AT) queueRemove(ep.key); // before the card, so a refused set never skips it
       if (kino.progress && typeof kino.progress.set === "function") {
         const card = { id: `${ep.showId}_${ep.key}`, fraction, title: ep.title, resume: { ref: refOfEp(ep) } };
         if (ep.show) card.label = ep.show.slice(0, 80);
         await kino.progress.set(card);
       }
-      if (fraction >= DONE_AT) queueRemove(ep.key);
     }
   } catch (e) {
     kino.log("playerEvent failed: " + (e && e.message));
