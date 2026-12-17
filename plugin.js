@@ -812,14 +812,28 @@ async function openHome(state) {
   const tab = SCREEN_TABS.includes(state.tab) ? state.tab : "queue";
   try {
     await refreshFollowed();
-    return { state: { tab, home: { at: Date.now() }, error: false } };
+    // First run (nothing queued, nothing followed): the Top of the country fills "Para empezar"; it is cached 6 h and never asks the iTunes search API.
+    let start;
+    if (firstRun()) {
+      try {
+        start = (await topShows(countryNow())).slice(0, START_MAX).map(slimShow);
+      } catch (e) {
+        kino.log("start top failed: " + (e && e.message));
+      }
+    }
+    return { state: { tab, home: { at: Date.now() }, error: false, ...(start ? { start } : {}) } };
   } catch (e) {
     kino.log("open failed: " + (e && e.message));
     return { state: { tab, error: true } };
   }
 }
 
-const BUSY_EVENTS = ["open", "retry", "tab", "search", "show", "follow"];
+const BUSY_EVENTS = ["open", "retry", "tab", "search", "show", "follow", "cat"];
+const START_MAX = 9;
+const firstRun = () => !queueList().length && !following().length;
+// [label es, label en, search term es, search term en]
+const CATS = [["Noticias", "News", "noticias", "news"], ["Historia", "History", "historia", "history"], ["Comedia", "Comedy", "comedia", "comedy"], ["Deportes", "Sports", "deportes", "sports"],
+  ["Ciencia", "Science", "ciencia", "science"], ["Sociedad y cultura", "Society & culture", "sociedad y cultura", "society and culture"], ["Tecnología", "Technology", "tecnología", "technology"], ["Infantil", "Kids", "infantil", "kids"]];
 
 // A show as the state carries it: small, https art only, no raw iTunes.
 function slimShow(s) {
@@ -912,8 +926,14 @@ async function handleEvent(ev) {
       const text = typedText(e);
       return text ? runSearch(text) : { state: { results: false } }; // an empty submit brings the Top back
     }
+    case "cat": {
+      const c = CATS.find((x) => x[2] === arg || x[3] === arg);
+      if (!c) return null;
+      const r = await runSearch(c[String(kino.lang || "").toLowerCase().startsWith("es") ? 2 : 3]);
+      return { state: { tab: "search", ...r.state } };
+    }
     case "show": {
-      const found = [...(state.results && Array.isArray(state.results.list) ? state.results.list : []), ...(Array.isArray(state.top) ? state.top : []), ...following()].find((x) => x && String(x.id) === arg);
+      const found = [...(Array.isArray(state.start) ? state.start : []), ...(state.results && Array.isArray(state.results.list) ? state.results.list : []), ...(Array.isArray(state.top) ? state.top : []), ...following()].find((x) => x && String(x.id) === arg);
       if (!found || !isShow(found)) return null;
       const s = await withFeed(found);
       if (s.feedUrl && found.id && following().some((x) => x.id === s.id && !x.feedUrl)) follow(s); // a followed show gains its feed
@@ -1081,6 +1101,22 @@ function suggestSection() {
   ] }))];
 }
 
+// "Para empezar": only while nothing is queued and nothing followed (read from storage at draw time); chips without the Top if it failed.
+function startSection(state, L) {
+  if (!firstRun()) return [];
+  const es = String(kino.lang || "").toLowerCase().startsWith("es");
+  const cc = countryName(countryNow());
+  const top = Array.isArray(state.start) ? state.start.slice(0, START_MAX) : [];
+  return [
+    heading("startTitle", "Para empezar", "Get started"),
+    ...(top.length ? [
+      { type: "Text", key: "startTop", style: "label", bold: true, color: "muted", ...tw(`Lo más escuchado en ${cc}`, `Top in ${cc}`) },
+      ...(L.tv ? showList("st", top, L) : [{ type: "GridView", key: "startGrid", columns: { compact: 3, medium: 4, expanded: 6 }, gap: 12, children: top.map((s, i) => coverCell("st", s, i)) }]),
+    ] : []),
+    { type: "Row", key: "startChips", wrap: true, gap: 8, children: CATS.map((c, i) => ({ type: "Button", key: "cat-" + i, variant: "secondary", ...tw(c[0], c[1], "labelText"), onPressed: press("cat", c[es ? 2 : 3]) })) },
+  ];
+}
+
 async function queueBody(state, L) {
   if (state.error) return [retryCard()];
   if (!state.home) return [skeletons()];
@@ -1093,6 +1129,7 @@ async function queueBody(state, L) {
     await resumeCard(),
     ...queueSection(state),
     ...suggestSection(),
+    ...startSection(state, L),
   ];
 }
 

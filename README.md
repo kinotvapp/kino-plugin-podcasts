@@ -1,7 +1,7 @@
 # Kino Podcast, a Kino plugin
 
 Podcasts from all over the world for [Kino](https://github.com/kinotvapp/kino-light): search any show, follow the ones you
-like and build your own queue (version 1.0.0, SDK `apiVersion` 35). Shows are found in Apple's open podcast directory
+like and build your own queue (version 1.0.1, SDK `apiVersion` 35). Shows are found in Apple's open podcast directory
 (iTunes Search API and the country Top charts) and every episode is read from the show's **own RSS feed**. One manifest,
 one JavaScript file, no build step. Kino Podcast plays the publisher's audio **as is**: it never proxies, re-broadcasts,
 caches or records audio.
@@ -45,6 +45,7 @@ Two red permissions at install:
 - **Mi cola** (first tab): on a phone, a card invites you once to add Kino Podcast to the Android home screen ("Agregar" or
   "Ahora no", never on TV). Then **Sigue escuchando** (the episode in progress, with its progress bar), **A continuación**
   (the queue, with an edit mode to reorder and remove) and **Para agregar** (suggestions).
+  On first run (empty queue, nothing followed) a **Para empezar** block adds the country Top (9 covers) and category chips that open Buscar.
 - **Nuevos**: the latest episodes of the shows you follow, newest first.
 - **Buscar**: search by show name, with the country **Top** below.
 - **Podcast page**: cover, name, author and episodes, with the **Seguir** button (once followed it reads **Siguiendo**; tap

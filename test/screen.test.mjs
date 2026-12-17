@@ -522,3 +522,47 @@ test("worst case: 200-char titles, 100 followed, 60 new, a 30-episode show, 25 r
   const answer = await t.send("search", { arg: "x" });
   assert.ok(JSON.stringify(answer.answer).length < 64 * 1024);
 });
+
+test("first run: «Para empezar» with 9 covers and the chips; a cover opens the podcast, a chip searches in Buscar", async () => {
+  const t = await setup({ pod: { top: Array.from({ length: 12 }, (_, i) => topRaw(i + 1)), search: [raw(77)] } });
+  const opened = await t.send("open");
+  assert.deepEqual(opened.dropped, []);
+  assert.equal(opened.answer.state.start.length, 9);
+  assert.ok(!t.net.asked.some((u) => u.includes("itunes.apple.com")), "open never asks the iTunes search API");
+  for (const over of [{}, IMMERSIVE, { device: "tv" }]) {
+    for (const lang of ["es", "en"]) {
+      const r = await t.draw({ ...over, lang, state: state(opened.answer.state) });
+      assert.deepEqual(r.dropped, [], `${JSON.stringify(over)} ${lang}`);
+      assert.ok(count(r.tree) < 600);
+      assert.ok(has(r.tree, lang === "es" ? /Para empezar/ : /Get started/));
+      assert.ok(has(r.tree, lang === "es" ? /Sociedad y cultura/ : /Society & culture/));
+      assert.equal(find(r.tree, (n) => /^(st-\d+|st-card-\d+)$/.test(n.key || "")).length, 9, `${JSON.stringify(over)} covers`);
+    }
+  }
+  const shown = await t.send("show", { arg: "3", state: state(opened.answer.state) });
+  assert.deepEqual(shown.dropped, []);
+  assert.equal(shown.answer.route.push, "podcast");
+  assert.equal(shown.answer.route.params.id, "3");
+  const cat = await t.send("cat", { arg: "noticias", state: state(opened.answer.state) });
+  assert.deepEqual(cat.dropped, []);
+  assert.equal(cat.answer.state.tab, "search");
+  assert.equal(cat.answer.state.results.list.length, 1);
+  assert.ok(t.net.asked.some((u) => u.includes("itunes.apple.com") && u.includes("noticias")));
+});
+
+test("«Para empezar» goes away with a follow or a queued episode; a failing Top leaves the chips only", async () => {
+  const s = (t) => state({ tab: "queue", home: { at: 1 }, start: [{ id: "1", title: "Top 1" }] });
+  const a = await setup({ pod: { top: [topRaw(1)] } });
+  put(a, "fol1", [{ id: "9", title: "Seguido", feedUrl: "https://f.example/9.xml" }]);
+  assert.ok(!has((await a.draw({ state: s() })).tree, /Para empezar/));
+  const b = await setup({ pod: { top: [topRaw(1)] } });
+  put(b, "q1", [ep(1)]);
+  assert.ok(!has((await b.draw({ state: s() })).tree, /Para empezar/));
+  const c = await setup({ pod: { fail: { "rss.marketingtools.apple.com": 500 } } });
+  const opened = await c.send("open");
+  assert.deepEqual(opened.dropped, []);
+  assert.ok(!opened.answer.state.start && !opened.answer.state.error);
+  const r = await c.draw({ state: state(opened.answer.state) });
+  assert.deepEqual(r.dropped, []);
+  assert.ok(has(r.tree, /Para empezar/) && has(r.tree, /Noticias/) && !has(r.tree, /No pudimos/));
+});
