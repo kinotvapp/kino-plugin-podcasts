@@ -14,7 +14,7 @@ affiliated with Apple.
 | Source | Used for |
 | --- | --- |
 | iTunes Search / lookup (`itunes.apple.com`) | Searching shows and finding a show's feed address. |
-| Apple Marketing Tools charts (`rss.marketingtools.apple.com`, `rss.applemarketingtools.com`) | The Top of the country. |
+| Apple Marketing Tools charts (`rss.marketingtools.apple.com`) | The Top of the country. `rss.applemarketingtools.com` is only declared: it redirects to `rss.marketingtools.apple.com`, which is the host that is asked. |
 | Each show's RSS feed | Episodes, durations, covers and the audio address. |
 
 Zeno was left out on purpose: its terms limit use to personal use and forbid automated use and retransmission, which a
@@ -37,7 +37,7 @@ Two red permissions at install:
 | --- | --- |
 | `screen` | Its own immersive screen (below). |
 | `search`, `home`, `browse`, `episodes`, `resolve` | Shows by name for Kino's search, Home rows with the country Top, "Ver más" pages. `episodes` lists a show's 30 newest episodes; `resolve` returns the episode's audio with its MIME type. |
-| `queue` | `upNext` feeds Kino's queue from Mi cola and, with `autoplay`, from new episodes of what you follow. |
+| `queue` | `upNext` feeds Kino's queue from Mi cola and, with `autoplay`, from new episodes of what you follow. `playerEvent` keeps the history and takes listened episodes off Mi cola. |
 | `progress` | Remembers how far you got in each episode. |
 
 ### The screen
@@ -47,20 +47,37 @@ Two red permissions at install:
   (the queue, with an edit mode to reorder and remove) and **Para agregar** (suggestions).
 - **Nuevos**: the latest episodes of the shows you follow, newest first.
 - **Buscar**: search by show name, with the country **Top** below.
-- **Podcast page**: cover, description and episodes, with **Seguir** / **Dejar de seguir**, and buttons to play or add to
-  Mi cola.
+- **Podcast page**: cover, name, author and episodes, with the **Seguir** button (once followed it reads **Siguiendo**; tap
+  it to unfollow), and buttons to play or add to Mi cola. Following needs the show's feed address: if the directory cannot
+  give it, you get a message and nothing is saved.
 - On TV the tabs go on top.
 
 ### Mi cola, follows and progress
 
 - **Mi cola** is your own list (50 episodes at most). Tapping an episode in it starts playing and hands Kino's queue what
   comes next, so the player's next/previous work as expected.
-- A **listened episode leaves Mi cola** (when the player moves on, or when it is about 95% done).
+- A **listened episode leaves Mi cola** when Kino moves on from it (the previous track of Kino's own queue history; starting
+  a fresh queue never drops the last one you played), or when it is about 95% done. This runs in `playerEvent`
+  (`trackChanged`, with the position when the player is visible).
 - When the queue ends and the `autoplay` setting is on, it keeps going with new episodes of the shows you follow; off, it
   stops.
 - **Progress limit:** Kino reports the position only while the player is visible, so **Sigue escuchando** shows a
   progress bar only for what played with the player on screen. Audio that ran with the screen off or the player closed is
   remembered as started, without a bar.
+
+## Episode numbers
+
+Kino saves positions and watched marks by season and episode number, so the numbers must not move when a new episode
+appears. If the feed gives `<itunes:episode>` (and `<itunes:season>`, 1 when missing) they are used. Otherwise the season is
+the year of the publication date (last three digits: Kino's seasons end at 999, so 2026 is season 26) and the number is
+the day of the year x 10 plus the place among that day's episodes (by episode key, 0 to 9). An episode with no date gets
+season 0 (Kino shows it as 1) and a number from its key.
+
+## Follows and feeds
+
+A followed show keeps its feed address, so it never needs an iTunes lookup to refresh. When storage trims the feed cache,
+the feeds of followed shows go last, so browsing other shows does not evict them; with more than 20 follows the oldest
+ones are re-read on the next open (12 are checked per open, rotating).
 
 ## Limits
 
@@ -89,7 +106,7 @@ the session never do.
 
 | Not here | Why |
 | --- | --- |
-| Notifications of new episodes | A plugin cannot run in the background. |
+| Notifications of new episodes | Background checks and notifications are out of 1.0. |
 | Downloads or offline listening | The audio is the publisher's; it is only streamed. |
 | Transcripts | Not in the feeds this plugin reads. |
 | ClaudIA / AI | Out of scope for 1.0.0. |

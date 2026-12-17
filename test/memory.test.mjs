@@ -147,6 +147,29 @@ test("resolve: a stored episode without an https audio is not a hit", async () =
   await assert.rejects(ok.resolve("ep:7:k1"), { code: "not_found" });
 });
 
+test("browsing evicts the other feeds before a followed show's", async () => {
+  const p = await plugin();
+  p.follow({ id: "1", title: "Mine", feedUrl: "https://f.example/1.xml" });
+  p.kino.storage.set("feed:1", JSON.stringify({ at: 1, data: [ep(1, "1")] })); // the oldest of all
+  for (let i = 2; i <= 30; i++) p.kino.storage.set("feed:" + i, JSON.stringify({ at: 100 + i, data: [ep(i, String(i))] }));
+  const net = fakePod({ lookup: [{ collectionId: 99, collectionName: "N", feedUrl: "https://f.example/99.xml" }], feeds: { "https://f.example/99.xml": '<rss><channel><item><title>x</title><guid>x</guid><enclosure url="https://c.example/x.mp3"/></item></channel></rss>' } });
+  const q = await plugin({ fetchImpl: net.fetchImpl });
+  for (let i = 1; i <= 30; i++) q.kino.storage.set("feed:" + i, p.kino.storage.get("feed:" + i) || "");
+  q.follow({ id: "1", title: "Mine", feedUrl: "https://f.example/1.xml" });
+  await q.feedOf({ id: "99", feedUrl: "https://f.example/99.xml" });
+  const keys = q.kino.storage.keys().filter((k) => k.startsWith("feed:"));
+  assert.ok(keys.includes("feed:1") && keys.includes("feed:99"));
+  assert.equal(keys.length, 20);
+});
+
+test("newEpisodes rows fall back to the show's art", async () => {
+  const p = await plugin();
+  p.follow({ id: "7", title: "Siete", art: "https://a.example/show.jpg" });
+  p.kino.storage.set("seen1", JSON.stringify({ 7: 0 }));
+  feed(p, "7", [ep(5, "7"), ep(6, "7", { art: "https://a.example/own.jpg" })]);
+  assert.deepEqual(p.newEpisodes().map((e) => e.art).sort(), ["https://a.example/own.jpg", "https://a.example/show.jpg"]);
+});
+
 test("worst case: the user keys stay under 200 KB in UTF-8 bytes (256 KB is the whole storage)", async () => {
   const WIDE = "ñá😀".repeat(70); // 2- and 4-byte characters, over every title cap
   const p = await plugin();

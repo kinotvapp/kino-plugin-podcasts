@@ -23,12 +23,15 @@ const CACHE_RE = /^(feed:|top1:|it1:|lk1:)/;
 // Cache keys of a family (or all), oldest first; an unreadable entry counts as the oldest.
 function cacheKeys(prefix) {
   try {
-    return kino.storage
+    const keys = kino.storage
       .keys()
       .filter((k) => (prefix ? k.startsWith(prefix) : CACHE_RE.test(k)))
       .map((k) => [k, (readJson(k) || {}).at || 0])
       .sort((x, y) => x[1] - y[1])
       .map(([k]) => k);
+    // Followed shows' feeds go last, so browsing never evicts them before the others.
+    const mine = new Set(following().map((s) => "feed:" + s.id));
+    return [...keys.filter((k) => !mine.has(k)), ...keys.filter((k) => mine.has(k))];
   } catch {
     return [];
   }
@@ -266,6 +269,13 @@ function episodeOf(block, showId) {
   if (Number.isFinite(when)) ep.date = when;
   const art = https((tagAttrs(block, "itunes:image")[0] || {}).href);
   if (art.startsWith("https://")) ep.art = art;
+  // The publisher's own numbers (Kino's limits: episode 1-99999, season 1-999); without them episodes() derives stable ones.
+  const num = parseInt(tagText(block, "itunes:episode"), 10);
+  if (num >= 1 && num <= 99999) {
+    ep.number = num;
+    const season = parseInt(tagText(block, "itunes:season"), 10);
+    if (season >= 1 && season <= 999) ep.season = season;
+  }
   return ep;
 }
 
@@ -358,7 +368,7 @@ function queueItems() {
 
 export async function search(query) {
   const q = String((query && query.q) || "").trim();
-  if (!q) return { items: [] };
+  if (!q || ["movie", "series", "music"].includes(query && query.type)) return { items: [] }; // iTunes allows ~20 searches a minute
   let shows = await searchShows(q, { cc: countryOf(kino.config, kino.lang) });
   if (!shows.length) shows = await searchShows(q, { cc: "" });
   return { items: shows.map(itemOf) };
@@ -369,7 +379,12 @@ export async function home() {
   const rows = [];
   const mine = queueItems();
   if (mine.length) rows.push({ id: "queue", title: t("rowQueue"), items: mine });
-  const top = await topShows(cc);
+  let top = [];
+  try {
+    top = await topShows(cc);
+  } catch (e) {
+    kino.log("top failed: " + (e && e.message)); // Mi cola still shows
+  }
   if (top.length) rows.push({ id: "top", title: t("rowTop", { country: countryName(cc) }), ref: "top:" + cc, items: top.map(itemOf) });
   return rows;
 }
@@ -388,18 +403,36 @@ async function episodesOf(id) {
   return { show, list: await feedOf(show) };
 }
 
+// (season, number) of every episode, stable when the feed gains a newer one (Kino keys saved positions and watched marks by them).
+// itunes:episode/season when the publisher set them; else season = the year (mod 1000: Kino's seasons end at 999) and
+// number = day of the year x 10 + rank among that day's episodes (by key, 0-9); an undated one gets season 0 and a number from its key.
+function numbering(list) {
+  const days = {};
+  const dayKey = (e) => new Date(e.date).toISOString().slice(0, 10);
+  for (const e of list) if (!(e.number > 0) && e.date > 0) (days[dayKey(e)] = days[dayKey(e)] || []).push(e.key);
+  for (const k of Object.keys(days)) days[k].sort();
+  return list.map((e) => {
+    if (e.number > 0) return [e.season > 0 ? e.season : 1, e.number];
+    if (!(e.date > 0)) return [0, (parseInt(keyOf(e.key), 36) % 99999) + 1]; // 99999: Kino's episode limit
+    const year = new Date(e.date).getUTCFullYear();
+    const doy = Math.floor((e.date - Date.UTC(year, 0, 1)) / 86400000) + 1;
+    return [year % 1000, doy * 10 + Math.min(9, days[dayKey(e)].indexOf(e.key))];
+  });
+}
+
 export async function episodes(ref) {
   const m = /^pod:(\d{1,20})$/.exec(String(ref || ""));
   if (!m) throw kino.error("not_found", "not a podcast ref: " + String(ref).slice(0, 80));
   const { show, list } = await episodesOf(m[1]);
   if (!list.length) throw kino.error("not_found", "no episodes in " + m[1], { userMessage: t("noEpisodes") });
+  const nums = numbering(list);
   const series = { title: show.title };
   if (show.art) series.poster = show.art;
   return {
     series,
-    // Newest first, numbered oldest first: the newest has the highest number (as Zeno FM does).
     episodes: list.map((e, i) => {
-      const ep = { season: 1, number: list.length - i, ref: `ep:${show.id}:${e.key}`, title: e.title.slice(0, 200) };
+      const [season, number] = nums[i];
+      const ep = { season, number, ref: `ep:${show.id}:${e.key}`, title: e.title.slice(0, 200) };
       const still = e.art || show.art;
       if (still) ep.still = still;
       if (e.secs) ep.runtimeMinutes = Math.max(1, Math.min(1000, Math.round(e.secs / 60)));
@@ -417,15 +450,14 @@ function mimeOf(type) {
 export async function resolve(ref) {
   const m = /^ep:(\d{1,20}):([A-Za-z0-9_-]{1,64})$/.exec(String(ref || ""));
   if (!m) throw kino.error("not_found", "unknown ref " + String(ref).slice(0, 80));
-  let ep;
-  try {
-    ep = (await episodesOf(m[1])).list.find((e) => e.key === m[2]);
-  } catch (e) {
-    ep = storedEp(String(ref), true); // the feed does not answer: what Mi cola or the history kept still plays
-    if (!ep) throw e;
+  // What Mi cola, the history, the session or a cached feed kept plays with no network (also an episode the 30-newest window left
+  // behind); then a followed show's own feed; the iTunes lookup only when neither has it.
+  let ep = storedEp(String(ref), true);
+  if (!ep) {
+    const f = following().find((s) => s.id === m[1] && s.feedUrl);
+    if (f) ep = (await feedOf(f)).find((e) => e.key === m[2]);
   }
-  // An episode the feed's 30-newest window left behind still plays from what Mi cola, the session or the history kept.
-  ep = ep || storedEp(String(ref), true);
+  if (!ep) ep = (await episodesOf(m[1])).list.find((e) => e.key === m[2]);
   if (!ep) throw kino.error("not_found", "episode not found", { userMessage: t("noAudio") });
   const stream = { url: ep.audio };
   const mime = mimeOf(ep.mime);
@@ -558,7 +590,7 @@ function newEpisodes() {
       const ref = refOfEp(e);
       if (skip.has(ref)) continue;
       skip.add(ref);
-      out.push(reduceEp(e, s.title));
+      out.push(reduceEp({ ...e, art: e.art || s.art }, s.title));
     }
   }
   return out.sort((a, b) => b.date - a.date);
@@ -651,6 +683,17 @@ function knownEp(ref, title) {
   return found ? reduceEp(found) : { key: m[2], showId: m[1], title: String(title || m[2]).slice(0, 200), date: 0 };
 }
 
+async function justPlayed(prev) {
+  try {
+    if (!kino.player || !kino.player.queue) return false;
+    const h = ((await kino.player.queue.list()) || {}).history;
+    const last = Array.isArray(h) ? h[h.length - 1] : null;
+    return !!last && last.ref === refOfEp(prev);
+  } catch {
+    return false; // no queue to read: nothing leaves Mi cola (the 95 % rule still applies)
+  }
+}
+
 // trackChanged: the new episode goes to the history and the one before it, if it was in Mi cola, leaves it (that is the
 // "listened" signal). A context with position and duration (only a visible player has them) saves the progress card and, from
 // 95 %, takes the episode off Mi cola. Never throws.
@@ -661,7 +704,8 @@ export async function playerEvent(event, ctx) {
       if (ep) {
         const prev = historyList()[0];
         recordPlayed(ep);
-        if (prev && !same(prev.ep, ep)) queueRemove(prev.ep.key);
+        // Only an episode Kino itself just finished (the last of its history) leaves Mi cola: a fresh start does not drop the last one played.
+        if (prev && !same(prev.ep, ep) && (await justPlayed(prev.ep))) queueRemove(prev.ep.key);
       }
     }
     const pos = Number(ctx && ctx.positionMs);
@@ -671,7 +715,7 @@ export async function playerEvent(event, ctx) {
       const fraction = Math.min(1, Math.max(0, pos / dur));
       if (fraction >= DONE_AT) queueRemove(ep.key); // before the card, so a refused set never skips it
       if (kino.progress && typeof kino.progress.set === "function") {
-        const card = { id: `${ep.showId}_${ep.key}`, fraction, title: ep.title, resume: { ref: refOfEp(ep) } };
+        const card = { id: `${ep.showId}_${ep.key}`, fraction, doneAt: DONE_AT, title: ep.title, resume: { ref: refOfEp(ep) } };
         if (ep.show) card.label = ep.show.slice(0, 80);
         await kino.progress.set(card);
       }
@@ -822,7 +866,7 @@ async function withFeed(s) {
   return slimShow(s);
 }
 
-const showEps = (s) => (s && ((readJson("feed:" + s.id) || {}).data || []).filter(isEp).slice(0, SHOW_EPS_MAX).map((e) => reduceEp(e, s.title))) || [];
+const showEps = (s) => (s && ((readJson("feed:" + s.id) || {}).data || []).filter(isEp).slice(0, SHOW_EPS_MAX).map((e) => reduceEp({ ...e, art: e.art || s.art }, s.title))) || [];
 
 // The events that do network work: whatever they answer (even nothing) hides the skeleton their press showed.
 export async function screenEvent(ev) {
@@ -859,17 +903,20 @@ async function handleEvent(ev) {
     case "open":
     case "retry":
       return openHome(state);
-    case "tab":
-      if (!SCREEN_TABS.includes(arg)) return null;
-      return { state: { tab: arg, ...(arg === "search" && !state.top ? await loadTop() : {}) } };
+    case "tab": {
+      const id = String(e.arg || e.value || ""); // buttons send arg, the bars send value
+      if (!SCREEN_TABS.includes(id)) return null;
+      return { state: { tab: id, ...(id === "search" && !state.top ? await loadTop() : {}) } };
+    }
     case "search": {
       const text = typedText(e);
-      return text ? runSearch(text) : null;
+      return text ? runSearch(text) : { state: { results: false } }; // an empty submit brings the Top back
     }
     case "show": {
       const found = [...(state.results && Array.isArray(state.results.list) ? state.results.list : []), ...(Array.isArray(state.top) ? state.top : []), ...following()].find((x) => x && String(x.id) === arg);
       if (!found || !isShow(found)) return null;
       const s = await withFeed(found);
+      if (s.feedUrl && found.id && following().some((x) => x.id === s.id && !x.feedUrl)) follow(s); // a followed show gains its feed
       try {
         await feedOf(s);
       } catch (err) {
@@ -882,6 +929,7 @@ async function handleEvent(ev) {
     case "follow": {
       if (!isShow(state.show)) return null;
       const s = await withFeed(state.show);
+      if (!s.feedUrl) return { toast: tw("No pudimos cargar este podcast ahora; inténtalo de nuevo.", "We couldn't load this podcast right now; try again.") }; // without a feed it would never refresh
       follow(s);
       return { state: { show: s, rev: (Number(state.rev) || 0) + 1 } };
     }

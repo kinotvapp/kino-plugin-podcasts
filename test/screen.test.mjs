@@ -243,7 +243,7 @@ test("an open that cannot read fails kindly with Reintentar, es and en; retry re
 test("tab switches keep the bottom bar; the other tabs draw something until Task 7", async () => {
   const t = await setup();
   for (const tab of ["new", "search", "queue"]) {
-    const r = await t.send("tab", { arg: tab });
+    const r = await t.send("tab", { value: tab }); // the bars send `value`, the buttons `arg`
     assert.deepEqual(r.dropped, []);
     assert.equal(r.answer.state.tab, tab);
     const d = await t.draw({ state: state({ tab }) });
@@ -251,6 +251,8 @@ test("tab switches keep the bottom bar; the other tabs draw something until Task
     assert.ok(has(d.tree, /"type":"navigationBar"/));
   }
   assert.equal((await t.send("tab", { arg: "zzz" })).answer.state, null);
+  assert.equal((await t.send("tab", { value: "zzz" })).answer.state, null);
+  assert.equal((await t.send("tab", { arg: "new" })).answer.state.tab, "new");
 });
 
 test("open against hung hosts ends well under Kino's 20 s and still draws the queue; the untried feeds come next", async () => {
@@ -410,7 +412,7 @@ test("Buscar: the search uses the country, then the whole world when it finds no
     assert.ok(has(d.tree, /Show 5/));
   }
   const blank = await t.send("search", { arg: "   " });
-  assert.equal(blank.answer.state, null);
+  assert.equal(blank.answer.state.results, false, "an empty submit clears the results: the Top comes back");
   const bad = await setup({ pod: { fail: { "itunes.apple.com": 403 } } });
   const failed = await bad.send("search", { arg: "x" });
   assert.deepEqual(failed.dropped, []);
@@ -475,6 +477,19 @@ test("following a Top show without feedUrl looks it up first; a show without epi
   const route = { name: "podcast", params: { id: "4" } };
   for (const over of DEVICES) assert.deepEqual((await t.draw({ ...over, route, state: state({ ...tab, show: top }) })).dropped, []);
   assert.deepEqual((await t.draw({ route, state: state() })).dropped, [], "a route without its show");
+});
+
+test("following a Top show whose lookup fails saves nothing and says so; a followed show without a feed gains it on opening", async () => {
+  const t = await setup({ pod: { top: [topRaw(4)], fail: { "itunes.apple.com": 500 } } });
+  const tab = (await t.send("tab", { arg: "search" })).answer.state;
+  const f = await t.send("follow", { state: state({ ...tab, show: { ...tab.top[0] } }) });
+  assert.deepEqual(f.dropped, []);
+  assert.ok(f.answer.toast, "a toast");
+  assert.equal(t.kino.storage.get("fol1"), null);
+  const ok = await setup({ pod: { top: [topRaw(4)], lookup: [raw(4, { feedUrl: "https://f.example/4.xml" })] } });
+  put(ok, "fol1", [{ id: "4", title: "Top 4" }]);
+  await ok.send("show", { arg: "4", state: state() });
+  assert.equal(JSON.parse(ok.kino.storage.get("fol1"))[0].feedUrl, "https://f.example/4.xml");
 });
 
 test("worst case: 200-char titles, 100 followed, 60 new, a 30-episode show, 25 results and a Top stay under 600 nodes and 64 KB (Review Focus 5)", async () => {

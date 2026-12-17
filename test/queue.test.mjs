@@ -89,8 +89,10 @@ const ev = (ref) => ({ type: "trackChanged", track: { queueId: "q", ref, title: 
 test("trackChanged records the episode and takes the previous one off Mi cola", async () => {
   const p = await plugin();
   for (const i of [1, 2, 3]) p.queueAdd(ep(i));
+  p.queue.seed({ current: R(1) });
   assert.equal(await p.playerEvent(ev(R(1))), null);
   assert.deepEqual(p.queueList().map((e) => e.key), ["k1", "k2", "k3"]);
+  p.queue.seed({ current: R(2), history: [R(1)] }); // Kino moved on: k1 is the last of its history
   await p.playerEvent(ev(R(2)));
   assert.deepEqual(p.queueList().map((e) => e.key), ["k2", "k3"]);
   await p.playerEvent(ev(R(2)));
@@ -101,6 +103,21 @@ test("trackChanged records the episode and takes the previous one off Mi cola", 
   assert.equal(await p.playerEvent(null), null);
 });
 
+test("a fresh start never drops the last episode played from Mi cola", async () => {
+  const p = await plugin();
+  for (const i of [1, 2, 3]) p.queueAdd(ep(i));
+  p.queue.seed({ current: R(1) });
+  await p.playerEvent(ev(R(1))); // A played a minute...
+  p.queue.seed({ current: R(3) }); // ...then a new queue starts at C: empty history
+  await p.playerEvent(ev(R(3)));
+  assert.deepEqual(p.queueList().map((e) => e.key), ["k1", "k2", "k3"]);
+  const bare = await plugin(); // no Kino queue to read: nothing leaves
+  bare.queueAdd(ep(1));
+  await bare.playerEvent(ev(R(1)));
+  await bare.playerEvent(ev(R(2)));
+  assert.ok(bare.queueHas("k1"));
+});
+
 test("progress is set only with a position; from 95% the episode leaves Mi cola", async () => {
   const p = await plugin();
   p.queueAdd(ep(1), "Siete");
@@ -109,6 +126,8 @@ test("progress is set only with a position; from 95% the episode leaves Mi cola"
   await p.playerEvent({ type: "queueChanged" }, { ref: R(1), positionMs: 30000, durationMs: 100000 });
   const card = await p.kino.progress.get("7_k1");
   assert.deepEqual([card.fraction, card.title, card.label, card.resume], [0.3, "Ep 1", "Siete", { ref: R(1) }]);
+  await p.playerEvent({ type: "x" }, { ref: R(1), positionMs: 92000, durationMs: 100000 });
+  assert.equal((await p.kino.progress.get("7_k1")).done, false, "doneAt 0.95: the bar stays at 92 %");
   assert.ok(p.queueHas("k1"));
   await p.playerEvent({ type: "queueChanged" }, { ref: R(1), positionMs: 96000, durationMs: 100000 });
   assert.ok(!p.queueHas("k1"));
