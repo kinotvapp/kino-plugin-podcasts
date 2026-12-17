@@ -131,5 +131,9 @@
       "label": "Abrir Kino Podcast",
       "labelEn": "Open Kino Podcast"
     }
+  },
+  "signature": {
+    "authorKey": "82b87b938e0a95b142467c815a8823cb54310a13a828c3c4c77b1eda43294ae6",
+    "value": "3892437fcdbed9017b0cf2ef0150cd8cfaa85485776ae51d098593f0eba3a441e5b40bfe73dfb897869d64abb1fdda988f8dfbf5f6c6889a740b9f37a601bc0f"
   }
 }
